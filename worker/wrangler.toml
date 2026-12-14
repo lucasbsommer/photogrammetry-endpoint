@@ -1,0 +1,10 @@
+name = "photogrammetry-upload"
+main = "src/index.js"
+compatibility_date = "2024-01-01"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "photogrammetry"
+
+[vars]
+RUNPOD_ENDPOINT_ID = "f71mp7yz2n0we9"

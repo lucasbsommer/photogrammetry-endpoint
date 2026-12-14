@@ -1,6 +1,7 @@
 """
 RunPod Serverless Handler: Video-to-3D Photogrammetry (v1 - COLMAP only)
 Pipeline: Video -> Frames (FFmpeg) -> COLMAP SfM -> Dense reconstruction -> PLY output
+Results are uploaded to Cloudflare R2 via the upload Worker.
 """
 
 import os
@@ -13,6 +14,21 @@ import runpod
 FRAME_INTERVAL = 1
 MAX_FRAMES = 200
 COLMAP_GPU_INDEX = "0"
+
+
+def upload_to_r2(file_path, r2_key, worker_url, upload_token):
+    with open(file_path, "rb") as f:
+        resp = requests.put(
+            f"{worker_url}/api/result/{r2_key}",
+            data=f,
+            headers={
+                "Authorization": f"Bearer {upload_token}",
+                "Content-Type": "application/octet-stream",
+            },
+            timeout=600,
+        )
+        resp.raise_for_status()
+    return r2_key
 
 
 def download_video(url, dest_path):
@@ -130,6 +146,7 @@ def handler(event):
     max_frames = job_input.get("max_frames", MAX_FRAMES)
     dense = job_input.get("dense", True)
     mesh = job_input.get("mesh", True)
+    r2_config = job_input.get("r2_upload")
 
     if not video_url:
         return {"error": "video_url is required"}
@@ -167,12 +184,21 @@ def handler(event):
         ], check=True, capture_output=True, text=True, timeout=120)
         yield {"status": "sfm_complete", "sparse_ply_bytes": os.path.getsize(sparse_ply)}
 
+        r2_keys = {}
+
         if not dense:
+            if r2_config:
+                yield {"status": "uploading_results"}
+                job_id = r2_config["job_id"]
+                r2_keys["sparse.ply"] = upload_to_r2(
+                    sparse_ply, f"results/{job_id}/sparse.ply",
+                    r2_config["worker_url"], r2_config["upload_token"])
             return {
                 "status": "complete",
                 "mode": "sparse_only",
                 "num_frames": num_frames,
                 "sparse_ply_bytes": os.path.getsize(sparse_ply),
+                "r2_keys": r2_keys if r2_keys else None,
             }
 
         # Dense reconstruction
@@ -182,11 +208,18 @@ def handler(event):
         yield {"status": "dense_complete", "fused_ply_bytes": fused_size}
 
         if not mesh:
+            if r2_config:
+                yield {"status": "uploading_results"}
+                job_id = r2_config["job_id"]
+                r2_keys["fused.ply"] = upload_to_r2(
+                    fused_ply, f"results/{job_id}/fused.ply",
+                    r2_config["worker_url"], r2_config["upload_token"])
             return {
                 "status": "complete",
                 "mode": "dense_only",
                 "num_frames": num_frames,
                 "fused_ply_bytes": fused_size,
+                "r2_keys": r2_keys if r2_keys else None,
             }
 
         # Poisson mesh
@@ -194,12 +227,24 @@ def handler(event):
         mesh_path = run_colmap_mesh(fused_ply, colmap_dir)
         mesh_size = os.path.getsize(mesh_path)
 
+        # Upload results to R2
+        if r2_config:
+            yield {"status": "uploading_results"}
+            job_id = r2_config["job_id"]
+            worker_url = r2_config["worker_url"]
+            token = r2_config["upload_token"]
+            r2_keys["fused.ply"] = upload_to_r2(
+                fused_ply, f"results/{job_id}/fused.ply", worker_url, token)
+            r2_keys["meshed.ply"] = upload_to_r2(
+                mesh_path, f"results/{job_id}/meshed.ply", worker_url, token)
+
         return {
             "status": "complete",
             "mode": "full_pipeline",
             "num_frames": num_frames,
             "fused_ply_bytes": fused_size,
             "mesh_ply_bytes": mesh_size,
+            "r2_keys": r2_keys if r2_keys else None,
         }
 
     except subprocess.TimeoutExpired as e:
