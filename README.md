@@ -37,3 +37,9 @@ Image builds via GitHub Actions on push to main. Uses NVIDIA CUDA 12.2 base with
 
 GPU: RTX 4090 or A5000 (24GB VRAM recommended).
 Idle timeout: 5 min. Max workers: 1 (adjust as needed).
+
+## Docker Image
+
+`ghcr.io/lucasbsommer/photogrammetry-endpoint:latest`
+
+Built automatically via GitHub Actions on push to main.
