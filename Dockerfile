@@ -1,5 +1,7 @@
 FROM colmap/colmap:latest
 
+LABEL org.opencontainers.image.source=https://github.com/lucasbsommer/photogrammetry-endpoint
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
