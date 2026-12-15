@@ -535,18 +535,18 @@ async function main() {
   if (!res.ok || data.error) throw new Error(data.error || 'Job not found');
   const keys = {};
   for (const f of data.files) if (f.name.endsWith('.ply')) keys[f.name] = f.key;
-  const rooms = new Set(Object.keys(keys).map(n => { const m = n.match(/^(?:fused|meshed)(?:_(\\d+))?\\.ply$/); return m ? Number(m[1] || 0) : null; }).filter(x => x !== null));
+  const rooms = new Set(Object.keys(keys).map(n => { const m = n.match(/^fused(?:_(\\d+))?\\.ply$/); return m ? Number(m[1] || 0) : null; }).filter(x => x !== null));
   const multi = rooms.size > 1;
   const labels = {};
   const order = [];
   const suffix = i => i === 0 ? '' : '_' + i;
   const names = ['mesh_balanced.ply', 'mesh_detailed.ply', 'mesh_closed.ply'];
+  let roomNo = 0;
   for (const i of [...rooms].sort((x, y) => x - y)) {
-    const r = multi ? 'Room ' + (i + 1) + ': ' : '';
+    roomNo++;
+    const r = multi ? 'Room ' + roomNo + ': ' : '';
     const add = (n, l) => { if (keys[n]) { labels[n] = r + l; order.push(n); } };
     add('fused' + suffix(i) + '.ply', 'dense points');
-    if (i === 0) for (const n of names) add(n, n.replace('mesh_', 'mesh ').replace('.ply', ''));
-    add('meshed' + suffix(i) + '.ply', i === 0 ? 'mesh (original)' : 'mesh');
   }
   if (!order.length) throw new Error('No PLY files found for this job (still processing?)');
   const loader = new PLYLoader();
@@ -649,7 +649,7 @@ export default {
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
         body: JSON.stringify({ input: {
           video_url: `${url.origin}/api/download/${videoKey}`,
-          frame_interval: 0.25, max_frames: 400,
+          frame_interval: 0.25, max_frames: 400, mesh: false,
           r2_upload: { worker_url: url.origin, upload_token: env.UPLOAD_TOKEN, job_id: newId },
         } }),
       });
@@ -702,6 +702,7 @@ export default {
                 video_url: videoUrl,
                 frame_interval: 0.25, // 4 frames/sec for enough overlap
                 max_frames: 400,
+                mesh: false,
                 r2_upload: {
                   worker_url: url.origin,
                   upload_token: env.UPLOAD_TOKEN,

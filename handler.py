@@ -148,13 +148,12 @@ def run_colmap_sfm(image_dir, workspace_dir, use_gpu=True):
         *gpu_opts("feature_extractor", "FeatureExtraction", "SiftExtraction", use_gpu),
     ], "feature_extractor")
 
-    # Exhaustive matching compares every frame pair (134 frames is only ~9k pairs), so frames
-    # on either side of a doorway can be linked into ONE model instead of one model per room.
+    # Sequential matching is fast; rooms that COLMAP cannot link stay as separate models (accepted).
     run_colmap_step([
-        "colmap", "exhaustive_matcher",
+        "colmap", "sequential_matcher",
         "--database_path", db_path,
-        *gpu_opts("exhaustive_matcher", "FeatureMatching", "SiftMatching", use_gpu),
-    ], "exhaustive_matcher", timeout=1500)
+        *gpu_opts("sequential_matcher", "FeatureMatching", "SiftMatching", use_gpu),
+    ], "sequential_matcher")
 
     mapper_cmd = [
         "colmap", "mapper",
@@ -202,6 +201,7 @@ def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, t
         "--input_path", sparse_model_dir,
         "--output_path", dense_dir,
         "--output_type", "COLMAP",
+        "--max_image_size", "1600",   # smaller than default: much faster dense stereo, plenty for room measurements
     ], "image_undistorter")
 
     run_colmap_step([
@@ -284,7 +284,7 @@ def handler(event):
     frame_interval = job_input.get("frame_interval", FRAME_INTERVAL)
     max_frames = job_input.get("max_frames", MAX_FRAMES)
     dense = job_input.get("dense", True)
-    mesh = job_input.get("mesh", True)
+    mesh = job_input.get("mesh", False)  # dense points only by default
     r2_config = job_input.get("r2_upload")
 
     if not video_url:
