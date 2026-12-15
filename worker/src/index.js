@@ -342,15 +342,15 @@ addEventListener('resize', () => {
 (function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
 
 async function main() {
-  const res = await fetch('/api/status/' + jobId);
+  const res = await fetch('/api/files/' + jobId);
   const data = await res.json();
   if (!res.ok || data.error) throw new Error(data.error || 'Job not found');
-  const keys = data.output && data.output.r2_keys;
-  if (!keys) throw new Error('Job is not finished yet (status: ' + data.status + ')');
-  // mesh first, then fused cloud, then sparse
-  const order = ['meshed.ply', 'fused.ply', 'sparse.ply'].filter(n => keys[n]);
-  if (!order.length) throw new Error('No PLY files found for this job');
-  const labels = { 'meshed.ply': 'Mesh', 'fused.ply': 'Dense points', 'sparse.ply': 'Sparse points' };
+  const keys = {};
+  for (const f of data.files) if (f.name.endsWith('.ply')) keys[f.name] = f.key;
+  const labels = { 'meshed.ply': 'Mesh (original)', 'mesh_balanced.ply': 'Mesh: balanced', 'mesh_detailed.ply': 'Mesh: detailed', 'mesh_closed.ply': 'Mesh: closed', 'fused.ply': 'Dense points', 'sparse.ply': 'Sparse points' };
+  // dense points first (most reliable), then meshes, then sparse
+  const order = ['fused.ply', 'mesh_balanced.ply', 'mesh_detailed.ply', 'mesh_closed.ply', 'meshed.ply', 'sparse.ply'].filter(n => keys[n]);
+  if (!order.length) throw new Error('No PLY files found for this job (still processing?)');
   const loader = new PLYLoader();
   const tabs = document.getElementById('tabs');
   let first = true;
@@ -403,6 +403,45 @@ export default {
       return new Response(VIEWER_PAGE, {
         headers: { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders },
       });
+    }
+
+    // List result files for a job
+    if (url.pathname.startsWith('/api/files/') && request.method === 'GET') {
+      const jobId = url.pathname.replace('/api/files/', '');
+      if (!/^[0-9a-f-]{36}$/.test(jobId)) {
+        return Response.json({ error: 'Bad job id' }, { status: 400, headers: corsHeaders });
+      }
+      const listed = await env.BUCKET.list({ prefix: `results/${jobId}/` });
+      const files = listed.objects.map(o => ({ name: o.key.split('/').pop(), key: o.key, size: o.size }));
+      return Response.json({ files }, { headers: { 'Cache-Control': 'no-store', ...corsHeaders } });
+    }
+
+    // Re-mesh an existing job from its stored dense point cloud (no re-upload)
+    if (url.pathname.startsWith('/api/remesh/') && request.method === 'POST') {
+      const jobId = url.pathname.replace('/api/remesh/', '');
+      if (!/^[0-9a-f-]{36}$/.test(jobId)) {
+        return Response.json({ error: 'Bad job id' }, { status: 400, headers: corsHeaders });
+      }
+      if (!(await env.BUCKET.head(`results/${jobId}/fused.ply`))) {
+        return Response.json({ error: 'No fused.ply for this job' }, { status: 404, headers: corsHeaders });
+      }
+      const r = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
+        body: JSON.stringify({ input: { remesh: { job_id: jobId, worker_url: url.origin, upload_token: env.UPLOAD_TOKEN } } }),
+      });
+      if (!r.ok) return Response.json({ error: 'RunPod error', details: await r.text() }, { status: 502, headers: corsHeaders });
+      const d = await r.json();
+      return Response.json({ runpod_id: d.id, status: d.status }, { headers: corsHeaders });
+    }
+
+    // Remesh run status
+    if (url.pathname.startsWith('/api/remesh-status/') && request.method === 'GET') {
+      const id = url.pathname.replace('/api/remesh-status/', '');
+      const r = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/status/${encodeURIComponent(id)}`, {
+        headers: { 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
+      });
+      return new Response(await r.text(), { status: r.status, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
     }
 
     // Upload video to R2 and trigger RunPod

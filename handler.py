@@ -216,8 +216,49 @@ def run_colmap_mesh(fused_ply, workspace_dir, depth=11, trim=5, point_weight=1):
     return mesh_path
 
 
+REMESH_VARIANTS = {
+    # name: (depth, trim, point_weight)
+    "mesh_balanced.ply": (10, 6, 1),
+    "mesh_detailed.ply": (11, 4, 1),
+    "mesh_closed.ply": (10, 2, 2),
+}
+
+
+def remesh(job_input):
+    """Re-run Poisson meshing on an existing job's fused.ply (no video / SfM / dense)."""
+    cfg = job_input["remesh"]
+    job_id = cfg["job_id"]
+    worker_url = cfg["worker_url"]
+    token = cfg["upload_token"]
+    work_dir = tempfile.mkdtemp(prefix="remesh_")
+    try:
+        fused = os.path.join(work_dir, "fused.ply")
+        download_video(f"{worker_url}/api/download/results/{job_id}/fused.ply", fused)
+        yield {"status": "fused_downloaded", "bytes": os.path.getsize(fused)}
+        r2_config = {"worker_url": worker_url, "upload_token": token, "job_id": job_id}
+        keys = {}
+        for name, (depth, trim, weight) in REMESH_VARIANTS.items():
+            out_dir = os.path.join(work_dir, name.replace(".ply", ""))
+            os.makedirs(out_dir, exist_ok=True)
+            try:
+                path = run_colmap_mesh(fused, out_dir, depth=depth, trim=trim, point_weight=weight)
+                path_named = os.path.join(work_dir, name)
+                shutil.move(path, path_named)
+                keys.update(upload_results(r2_config, {name: path_named}))
+                yield {"status": "variant_done", "variant": name, "bytes": os.path.getsize(path_named) if os.path.exists(path_named) else None}
+            except Exception as e:
+                print(f"remesh variant {name} failed: {e}", flush=True)
+                yield {"status": "variant_failed", "variant": name, "error": str(e)[:300]}
+        yield {"status": "complete", "mode": "remesh", "r2_keys": keys}
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def handler(event):
     job_input = event.get("input", {})
+    if job_input.get("remesh"):
+        yield from remesh(job_input)
+        return
     video_url = job_input.get("video_url")
     frame_interval = job_input.get("frame_interval", FRAME_INTERVAL)
     max_frames = job_input.get("max_frames", MAX_FRAMES)
