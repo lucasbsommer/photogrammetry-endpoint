@@ -167,6 +167,10 @@ canvas { display: block; }
 .opts { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 .opts label { display: block; width: 100%; color: #aaa; font-size: 0.78rem; }
 .opts input[type=range] { width: 100%; }
+select { background:#1a1a1a; color:#ccc; border:1px solid #333; border-radius:6px; padding:4px; }
+#measInfo { color:#e0e0e0 !important; }
+#measInfo input { width:70px; background:#1a1a1a; color:#fff; border:1px solid #333; border-radius:4px; padding:2px 4px; }
+#measInfo button { background:#1a1a1a; color:#ccc; border:1px solid #333; border-radius:6px; padding:3px 8px; cursor:pointer; font-size:0.78rem; }
 .info { color: #888; font-size: 0.78rem; line-height: 1.5; }
 .info a { color: #4a9eff; text-decoration: none; }
 #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; background: rgba(10,10,10,0.85); z-index: 5; }
@@ -188,6 +192,12 @@ canvas { display: block; }
     <button id="resetBtn">Reset view</button>
     <label>Point size <input type="range" id="ptSize" min="1" max="8" step="0.5" value="2"></label>
   </div>
+  <div class="opts">
+    <button id="measBtn">Measure</button>
+    <button id="measClear">Clear</button>
+    <select id="unitSel"><option value="ft">ft</option><option value="m">m</option></select>
+  </div>
+  <div class="info" id="measInfo" style="display:none;margin-bottom:6px"></div>
   <div class="info" id="info"></div>
   <div class="info" style="margin-top:6px">Drag: rotate. Right-drag or two fingers: pan. Scroll or pinch: zoom.</div>
   <div class="info" style="margin-top:6px"><a href="/">Back to upload</a></div>
@@ -335,6 +345,80 @@ document.getElementById('ptSize').oninput = e => {
   if (m && m.isPoints) m.object.material.size = m.size * 0.002 * Number(e.target.value);
 };
 
+
+// ---- Measurement tool ----
+const rc = new THREE.Raycaster();
+const measInfo = document.getElementById('measInfo');
+let measuring = false, pts = [], pickMarks = [], lines = [];
+let scale = 1;  // meters per model unit; calibrated per room/model
+const skey = () => 'scale:' + jobId + ':' + current;
+function loadScale() { scale = Number(localStorage.getItem(skey())) || 1; }
+const toUnit = m => document.getElementById('unitSel').value === 'ft' ? m * 3.28084 : m;
+const fmtDist = modelDist => {
+  const m = modelDist * scale;
+  if (!localStorage.getItem(skey())) return modelDist.toFixed(3) + ' model units (not calibrated)';
+  const u = document.getElementById('unitSel').value;
+  if (u === 'ft') { const ft = toUnit(m); const f = Math.floor(ft); return f + "' " + ((ft - f) * 12).toFixed(1) + '" (' + ft.toFixed(2) + ' ft)'; }
+  return m.toFixed(3) + ' m';
+};
+function pickPoint(ev) {
+  const m = current && models[current];
+  if (!m) return null;
+  const r = renderer.domElement.getBoundingClientRect();
+  rc.setFromCamera(new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1), camera);
+  rc.params.Points.threshold = m.size * 0.004;
+  group.updateMatrixWorld(true);
+  const hits = rc.intersectObject(m.object, false);
+  if (!hits.length) return null;
+  // for point clouds prefer the nearest point to the camera among close-to-ray hits
+  hits.sort((a, b) => ((a.distanceToRay ?? 0) - (b.distanceToRay ?? 0)) || (a.distance - b.distance));
+  return hits[0].point.clone();
+}
+function addMark(p) {
+  const m = models[current];
+  const g = new THREE.SphereGeometry(m.size * 0.006, 12, 12);
+  const mk = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0xffd400, depthTest: false }));
+  mk.position.copy(p); mk.renderOrder = 1000; scene.add(mk); pickMarks.push(mk);
+}
+function addLine(a, b) {
+  const geo = new THREE.BufferGeometry().setFromPoints([a, b]);
+  const ln = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffd400, depthTest: false }));
+  ln.renderOrder = 1000; scene.add(ln); lines.push(ln);
+}
+let segs = [];
+function renderMeas() {
+  if (!measuring) { measInfo.style.display = 'none'; return; }
+  measInfo.style.display = 'block';
+  let h = segs.length ? segs.map((d, i) => '#' + (i + 1) + ': <b>' + fmtDist(d) + '</b>').join('<br>') : 'Click two points on the model.';
+  if (pts.length === 1) h += '<br>Click the second point...';
+  if (segs.length) h += '<div style="margin-top:6px">Set scale: last line is <input id="knownLen" type="number" step="any" placeholder="length"> <span id="knownUnit">' + document.getElementById('unitSel').value + '</span> <button id="applyScale">Apply</button></div>';
+  measInfo.innerHTML = h;
+  const ap = document.getElementById('applyScale');
+  if (ap) ap.onclick = () => {
+    const v = Number(document.getElementById('knownLen').value);
+    if (!(v > 0)) return;
+    const meters = document.getElementById('unitSel').value === 'ft' ? v / 3.28084 : v;
+    scale = meters / segs[segs.length - 1];
+    localStorage.setItem(skey(), String(scale));
+    renderMeas();
+  };
+}
+function clearMeas() { [...pickMarks, ...lines].forEach(o => scene.remove(o)); pickMarks = []; lines = []; pts = []; segs = []; renderMeas(); }
+document.getElementById('measBtn').onclick = e => { measuring = !measuring; e.target.classList.toggle('on', measuring); renderer.domElement.style.cursor = measuring ? 'crosshair' : ''; renderMeas(); };
+document.getElementById('measClear').onclick = clearMeas;
+document.getElementById('unitSel').onchange = renderMeas;
+let down = null;
+renderer.domElement.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY }; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!measuring || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4 || e.button !== 0) return;
+  const p = pickPoint(e);
+  if (!p) return;
+  if (pts.length === 2) { [...pickMarks, ...lines].forEach(o => scene.remove(o)); pickMarks = []; lines = []; pts = []; }
+  pts.push(p); addMark(p);
+  if (pts.length === 2) { addLine(pts[0], pts[1]); segs.push(pts[0].distanceTo(pts[1])); }
+  renderMeas();
+});
+
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
@@ -347,7 +431,7 @@ async function main() {
   if (!res.ok || data.error) throw new Error(data.error || 'Job not found');
   const keys = {};
   for (const f of data.files) if (f.name.endsWith('.ply')) keys[f.name] = f.key;
-  const rooms = new Set(Object.keys(keys).map(n => { const m = n.match(/^(?:fused|sparse|meshed)(?:_(\\d+))?\\.ply$/); return m ? Number(m[1] || 0) : null; }).filter(x => x !== null));
+  const rooms = new Set(Object.keys(keys).map(n => { const m = n.match(/^(?:fused|meshed)(?:_(\\d+))?\\.ply$/); return m ? Number(m[1] || 0) : null; }).filter(x => x !== null));
   const multi = rooms.size > 1;
   const labels = {};
   const order = [];
@@ -359,7 +443,6 @@ async function main() {
     add('fused' + suffix(i) + '.ply', 'dense points');
     if (i === 0) for (const n of names) add(n, n.replace('mesh_', 'mesh ').replace('.ply', ''));
     add('meshed' + suffix(i) + '.ply', i === 0 ? 'mesh (original)' : 'mesh');
-    add('sparse' + suffix(i) + '.ply', 'sparse');
   }
   if (!order.length) throw new Error('No PLY files found for this job (still processing?)');
   const loader = new PLYLoader();
@@ -370,11 +453,12 @@ async function main() {
     build(name, loader.parse(buf));
     const b = document.createElement('button');
     b.textContent = labels[name]; b.dataset.n = name;
-    b.onclick = () => show(name);
+    b.onclick = () => { clearMeas(); show(name); loadScale(); renderMeas(); };
     tabs.appendChild(b);
     if (first) {
       first = false;
       show(name);
+      loadScale();
       loading.style.display = 'none';
       document.getElementById('panel').style.display = 'block';
     }

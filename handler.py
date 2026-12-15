@@ -148,23 +148,32 @@ def run_colmap_sfm(image_dir, workspace_dir, use_gpu=True):
         *gpu_opts("feature_extractor", "FeatureExtraction", "SiftExtraction", use_gpu),
     ], "feature_extractor")
 
-    seq_help = subprocess.run(["colmap", "sequential_matcher", "--help"], capture_output=True, text=True)
-    seq_help = seq_help.stdout + seq_help.stderr
-    # wider overlap links more frames (helps join adjacent rooms)
-    extra = ["--SequentialMatching.overlap", "25"] if "SequentialMatching.overlap" in seq_help else []
+    # Exhaustive matching compares every frame pair (134 frames is only ~9k pairs), so frames
+    # on either side of a doorway can be linked into ONE model instead of one model per room.
     run_colmap_step([
-        "colmap", "sequential_matcher",
+        "colmap", "exhaustive_matcher",
         "--database_path", db_path,
-        *extra,
-        *gpu_opts("sequential_matcher", "FeatureMatching", "SiftMatching", use_gpu),
-    ], "sequential_matcher")
+        *gpu_opts("exhaustive_matcher", "FeatureMatching", "SiftMatching", use_gpu),
+    ], "exhaustive_matcher", timeout=1500)
 
-    run_colmap_step([
+    mapper_cmd = [
         "colmap", "mapper",
         "--database_path", db_path,
         "--image_path", image_dir,
         "--output_path", sparse_dir,
-    ], "mapper", timeout=1200)
+    ]
+    try:
+        # more permissive registration so weakly-connected frames still join the main model
+        run_colmap_step(mapper_cmd + [
+            "--Mapper.abs_pose_min_num_inliers", "15",
+            "--Mapper.abs_pose_min_inlier_ratio", "0.15",
+            "--Mapper.min_num_matches", "10",
+        ], "mapper", timeout=1500)
+    except subprocess.CalledProcessError as e:
+        print(f"mapper with tuned options failed ({(e.stderr or '')[-200:]}); retrying with defaults", flush=True)
+        shutil.rmtree(sparse_dir, ignore_errors=True)
+        os.makedirs(sparse_dir, exist_ok=True)
+        run_colmap_step(mapper_cmd, "mapper", timeout=1500)
 
     # COLMAP writes one sub-model per disconnected reconstruction (e.g. one per room).
     # Keep every reasonably large one, biggest first.
@@ -359,8 +368,9 @@ def handler(event):
                 except Exception as e:
                     if i == 0:
                         raise
-                    print(f"dense for model {i} failed: {e}", flush=True)
-                    yield {"status": "dense_failed", "model": i}
+                    err_tail = (getattr(e, "stderr", None) or str(e))[-300:]
+                    print(f"dense for model {i} failed: {err_tail}", flush=True)
+                    yield {"status": "dense_failed", "model": i, "error": err_tail}
                     continue
                 stats[f"fused_ply_bytes_{i}"] = os.path.getsize(fused_ply)
                 files[fname("fused", i)] = fused_ply
