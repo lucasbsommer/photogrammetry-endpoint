@@ -197,6 +197,8 @@ export default {
             body: JSON.stringify({
               input: {
                 video_url: videoUrl,
+                frame_interval: 0.25, // 4 frames/sec for enough overlap
+                max_frames: 400,
                 r2_upload: {
                   worker_url: url.origin,
                   upload_token: env.UPLOAD_TOKEN,
