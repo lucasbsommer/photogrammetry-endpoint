@@ -199,13 +199,18 @@ def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True):
     return fused_path
 
 
-def run_colmap_mesh(fused_ply, workspace_dir):
+def run_colmap_mesh(fused_ply, workspace_dir, depth=11, trim=5, point_weight=1):
+    """Poisson mesh. Defaults are looser than COLMAP's (trim=10) so sparse
+    walls/ceilings are not trimmed away, which left only the floor."""
     mesh_path = os.path.join(workspace_dir, "meshed.ply")
 
     run_colmap_step([
         "colmap", "poisson_mesher",
         "--input_path", fused_ply,
         "--output_path", mesh_path,
+        "--PoissonMeshing.depth", str(depth),
+        "--PoissonMeshing.trim", str(trim),
+        "--PoissonMeshing.point_weight", str(point_weight),
     ], "poisson_mesher")
 
     return mesh_path
@@ -296,7 +301,11 @@ def handler(event):
             if mesh:
                 update_job(r2_config, "IN_PROGRESS", stage="generating_mesh")
                 yield {"status": "generating_mesh"}
-                mesh_path = run_colmap_mesh(fused_ply, colmap_dir)
+                mesh_path = run_colmap_mesh(
+                    fused_ply, colmap_dir,
+                    depth=job_input.get("poisson_depth", 11),
+                    trim=job_input.get("poisson_trim", 5),
+                )
                 stats["mesh_ply_bytes"] = os.path.getsize(mesh_path)
                 files["meshed.ply"] = mesh_path
                 mode = "full_pipeline"

@@ -117,7 +117,8 @@ async function pollStatus(jobId) {
         statusEl.textContent = 'Processing complete!';
         let html = '<h3>3D Model Ready</h3>';
         if (out.downloads) {
-          html += '<p style="margin-top:0.5rem">Download your files:</p><ul style="margin-top:0.5rem;padding-left:1.2rem;list-style:disc">';
+          html += '<p style="margin-top:0.5rem"><a href="/view/' + jobId + '" style="font-size:1rem;font-weight:600">Open 3D viewer</a></p>';
+        html += '<p style="margin-top:0.5rem">Download your files:</p><ul style="margin-top:0.5rem;padding-left:1.2rem;list-style:disc">';
           for (const [name, url] of Object.entries(out.downloads)) {
             html += '<li><a href="' + url + '" download>' + name + '</a></li>';
           }
@@ -146,6 +147,235 @@ async function pollStatus(jobId) {
 </body>
 </html>`;
 
+const VIEWER_PAGE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Boss PDX - 3D Viewer</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+#stage { position: fixed; inset: 0; }
+canvas { display: block; }
+.panel { position: fixed; top: 12px; left: 12px; background: rgba(17,17,17,0.9); border: 1px solid #222; border-radius: 10px; padding: 12px 14px; font-size: 0.85rem; max-width: 280px; }
+.panel h1 { font-size: 1rem; color: #fff; margin-bottom: 8px; }
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.tabs button, .opts button { background: #1a1a1a; color: #ccc; border: 1px solid #333; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 0.8rem; }
+.tabs button.active, .opts button.on { background: #4a9eff; border-color: #4a9eff; color: #fff; }
+.opts button:disabled, .opts input:disabled { opacity: 0.35; cursor: not-allowed; }
+.opts { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.opts label { display: block; width: 100%; color: #aaa; font-size: 0.78rem; }
+.opts input[type=range] { width: 100%; }
+.info { color: #888; font-size: 0.78rem; line-height: 1.5; }
+.info a { color: #4a9eff; text-decoration: none; }
+#loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; background: rgba(10,10,10,0.85); z-index: 5; }
+#loading .bar { width: 240px; height: 6px; background: #1a1a1a; border-radius: 6px; overflow: hidden; }
+#loading .fill { height: 100%; width: 0; background: #4a9eff; transition: width 0.2s; }
+#err { color: #ff6b6b; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="loading"><div id="loadmsg">Loading model...</div><div class="bar"><div class="fill" id="fill"></div></div><div id="err"></div></div>
+<div class="panel" id="panel" style="display:none">
+  <h1>3D Preview</h1>
+  <div class="tabs" id="tabs"></div>
+  <div class="opts">
+    <button id="bgBtn">Background</button>
+    <button id="wireBtn">Wireframe</button>
+    <button id="axesBtn">Axes</button>
+    <button id="resetBtn">Reset view</button>
+    <label>Point size <input type="range" id="ptSize" min="1" max="8" step="0.5" value="2"></label>
+  </div>
+  <div class="info" id="info"></div>
+  <div class="info" style="margin-top:6px">Drag: rotate. Right-drag or two fingers: pan. Scroll or pinch: zoom.</div>
+  <div class="info" style="margin-top:6px"><a href="/">Back to upload</a></div>
+</div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
+
+const jobId = location.pathname.split('/').filter(Boolean)[1];
+const stage = document.getElementById('stage');
+const loading = document.getElementById('loading');
+const loadmsg = document.getElementById('loadmsg');
+const fill = document.getElementById('fill');
+const errEl = document.getElementById('err');
+const infoEl = document.getElementById('info');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const dark = 0x0a0a0a, light = 0xdddddd;
+let bgDark = true;
+scene.background = new THREE.Color(dark);
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.001, 10000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
+const dl = new THREE.DirectionalLight(0xffffff, 1.0);
+camera.add(dl); scene.add(camera);
+const axes = new THREE.AxesHelper(1); axes.visible = false;
+axes.material.depthTest = false; axes.renderOrder = 999; scene.add(axes);
+
+const models = {};   // name -> { object, info }
+let current = null, home = null, wire = false;
+const group = new THREE.Group();
+// COLMAP/OpenMVS coordinates are Y-down; flip so the model appears upright
+group.rotation.x = Math.PI;
+scene.add(group);
+
+function fetchBuffer(url, label) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url);
+    xhr.responseType = 'arraybuffer';
+    xhr.onprogress = e => {
+      if (e.lengthComputable) fill.style.width = Math.round(e.loaded / e.total * 100) + '%';
+      loadmsg.textContent = 'Loading ' + label + ' (' + (e.loaded / 1048576).toFixed(1) + ' MB)...';
+    };
+    xhr.onload = () => xhr.status === 200 ? resolve(xhr.response) : reject(new Error(label + ': HTTP ' + xhr.status));
+    xhr.onerror = () => reject(new Error(label + ': network error'));
+    xhr.send();
+  });
+}
+
+function build(name, geom) {
+  geom.computeBoundingBox();
+  const hasColor = !!geom.getAttribute('color');
+  let obj, info;
+  const n = geom.getAttribute('position').count;
+  if (geom.index && geom.index.count > 0) {
+    if (!geom.getAttribute('normal')) geom.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({ color: hasColor ? 0xffffff : 0xb8b8b8, vertexColors: hasColor, side: THREE.DoubleSide, roughness: 0.9, metalness: 0 });
+    obj = new THREE.Mesh(geom, mat);
+    info = n.toLocaleString() + ' vertices, ' + (geom.index.count / 3).toLocaleString() + ' faces' + (hasColor ? ', vertex colors' : ', no color');
+  } else {
+    const mat = new THREE.PointsMaterial({ size: 0.01, sizeAttenuation: true, vertexColors: hasColor, color: hasColor ? 0xffffff : 0x9ecbff });
+    obj = new THREE.Points(geom, mat);
+    info = n.toLocaleString() + ' points' + (hasColor ? ', colored' : '');
+  }
+  obj.visible = false;
+  group.add(obj);
+  models[name] = { object: obj, info, geom, isPoints: obj.isPoints };
+}
+
+function robustBox(geom) {
+  // percentile box (3%-97%) so stray outlier points do not wreck the framing
+  const pos = geom.getAttribute('position');
+  const n = pos.count, step = Math.max(1, Math.floor(n / 50000));
+  const xs = [], ys = [], zs = [];
+  for (let i = 0; i < n; i += step) { xs.push(pos.getX(i)); ys.push(pos.getY(i)); zs.push(pos.getZ(i)); }
+  const q = (a, f) => { a.sort((x, y) => x - y); return a[Math.floor(f * (a.length - 1))]; };
+  return new THREE.Box3(
+    new THREE.Vector3(q(xs, 0.03), q(ys, 0.03), q(zs, 0.03)),
+    new THREE.Vector3(q(xs, 0.97), q(ys, 0.97), q(zs, 0.97)));
+}
+
+function frame(name) {
+  const m = models[name];
+  if (!m.box) m.box = robustBox(m.geom);
+  const c = m.box.getCenter(new THREE.Vector3());
+  const size = m.box.getSize(new THREE.Vector3()).length();
+  m.object.position.set(-c.x, -c.y, -c.z);
+  m.size = size;
+  if (m.isPoints) m.object.material.size = size * 0.002 * Number(document.getElementById('ptSize').value);
+  return size;
+}
+
+function show(name) {
+  for (const [k, m] of Object.entries(models)) m.object.visible = (k === name);
+  current = name;
+  const size = frame(name);
+  if (!home || home.for !== name) {
+    camera.position.set(0, size * 0.5, size * 0.9);
+    controls.target.set(0, 0, 0);
+    camera.near = size / 1000; camera.far = size * 100; camera.updateProjectionMatrix();
+    controls.update();
+    home = { for: name, pos: camera.position.clone() };
+  }
+  axes.scale.setScalar(size * 0.4);
+  infoEl.textContent = models[name].info;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.n === name));
+  applyWire();
+  sync();
+}
+
+function applyWire() {
+  const m = current && models[current];
+  if (m && !m.isPoints) m.object.material.wireframe = wire;
+}
+function sync() {
+  const m = current && models[current];
+  const pts = !!(m && m.isPoints);
+  const set = (id, on, dis) => { const b = document.getElementById(id); b.classList.toggle('on', on); b.disabled = !!dis; b.title = dis ? 'Only applies to the mesh' : ''; };
+  set('bgBtn', !bgDark, false);
+  set('wireBtn', wire && !pts, pts);
+  set('axesBtn', axes.visible, false);
+  document.getElementById('ptSize').disabled = !pts;
+}
+
+document.getElementById('bgBtn').onclick = () => { bgDark = !bgDark; scene.background = new THREE.Color(bgDark ? dark : light); sync(); };
+document.getElementById('wireBtn').onclick = () => { wire = !wire; applyWire(); sync(); };
+document.getElementById('axesBtn').onclick = () => { axes.visible = !axes.visible; sync(); };
+document.getElementById('resetBtn').onclick = () => { if (!current) return; home = null; show(current); };
+document.getElementById('ptSize').oninput = e => {
+  const m = current && models[current];
+  if (m && m.isPoints) m.object.material.size = m.size * 0.002 * Number(e.target.value);
+};
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+(function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+
+async function main() {
+  const res = await fetch('/api/status/' + jobId);
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || 'Job not found');
+  const keys = data.output && data.output.r2_keys;
+  if (!keys) throw new Error('Job is not finished yet (status: ' + data.status + ')');
+  // mesh first, then fused cloud, then sparse
+  const order = ['meshed.ply', 'fused.ply', 'sparse.ply'].filter(n => keys[n]);
+  if (!order.length) throw new Error('No PLY files found for this job');
+  const labels = { 'meshed.ply': 'Mesh', 'fused.ply': 'Dense points', 'sparse.ply': 'Sparse points' };
+  const loader = new PLYLoader();
+  const tabs = document.getElementById('tabs');
+  let first = true;
+  for (const name of order) {
+    const buf = await fetchBuffer('/api/download/' + keys[name], labels[name]);
+    build(name, loader.parse(buf));
+    const b = document.createElement('button');
+    b.textContent = labels[name]; b.dataset.n = name;
+    b.onclick = () => show(name);
+    tabs.appendChild(b);
+    if (first) {
+      first = false;
+      show(name);
+      loading.style.display = 'none';
+      document.getElementById('panel').style.display = 'block';
+    }
+    fill.style.width = '0%';
+  }
+  show(current);
+}
+main().catch(e => { errEl.textContent = e.message; loadmsg.textContent = 'Could not load model'; console.error(e); });
+</script>
+</body>
+</html>`;
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -164,6 +394,13 @@ export default {
     // Serve upload page
     if (url.pathname === '/' && request.method === 'GET') {
       return new Response(UPLOAD_PAGE, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders },
+      });
+    }
+
+    // 3D viewer page
+    if (/^\/view\/[0-9a-f-]{36}\/?$/.test(url.pathname) && request.method === 'GET') {
+      return new Response(VIEWER_PAGE, {
         headers: { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders },
       });
     }
