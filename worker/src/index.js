@@ -153,7 +153,7 @@ export default {
     // CORS headers for all responses
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-Filename',
     };
 
@@ -258,6 +258,27 @@ export default {
       return Response.json({ ok: true, key }, { headers: corsHeaders });
     }
 
+    // Update job status from RunPod handler (merges into jobs/{id}.json)
+    if (url.pathname.startsWith('/api/job/') && request.method === 'PUT') {
+      const token = request.headers.get('Authorization')?.replace('Bearer ', '');
+      if (token !== env.UPLOAD_TOKEN) {
+        return Response.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders });
+      }
+      const jobId = url.pathname.replace('/api/job/', '');
+      if (!/^[0-9a-f-]{36}$/.test(jobId)) {
+        return Response.json({ error: 'Bad job id' }, { status: 400, headers: corsHeaders });
+      }
+      const existing = await env.BUCKET.get(`jobs/${jobId}.json`);
+      if (!existing) {
+        return Response.json({ error: 'Job not found' }, { status: 404, headers: corsHeaders });
+      }
+      const merged = { ...JSON.parse(await existing.text()), ...(await request.json()) };
+      await env.BUCKET.put(`jobs/${jobId}.json`, JSON.stringify(merged), {
+        httpMetadata: { contentType: 'application/json' },
+      });
+      return Response.json({ ok: true, job: merged }, { headers: corsHeaders });
+    }
+
     // Check job status via RunPod API
     if (url.pathname.startsWith('/api/status/') && request.method === 'GET') {
       const jobId = url.pathname.replace('/api/status/', '');
@@ -276,10 +297,20 @@ export default {
             headers: { 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
           }
         );
-        const statusData = await statusRes.json();
+        const statusData = statusRes.ok ? await statusRes.json() : { status: jobData.status };
+
+        // The R2 job record is authoritative once the handler reported a terminal state
+        if (jobData.status === 'COMPLETED' || jobData.status === 'FAILED') {
+          statusData.status = jobData.status;
+          statusData.output = jobData.status === 'FAILED'
+            ? { error: jobData.error || 'Processing failed', r2_keys: jobData.r2_keys }
+            : (jobData.output || { r2_keys: jobData.r2_keys });
+        } else if (jobData.stage) {
+          statusData.stage = jobData.stage;
+        }
 
         // If completed successfully, build download links
-        if (statusData.status === 'COMPLETED' && statusData.output && !statusData.output.error) {
+        if (statusData.output && !statusData.output.error) {
           const output = statusData.output;
           if (output.r2_keys) {
             output.downloads = {};

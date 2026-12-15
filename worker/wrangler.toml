@@ -1,6 +1,7 @@
 name = "photogrammetry-upload"
 main = "src/index.js"
 compatibility_date = "2024-01-01"
+account_id = "8402e58e85d8861966fc1308cc2ec1a2"
 
 [[r2_buckets]]
 binding = "BUCKET"
