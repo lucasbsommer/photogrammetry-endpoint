@@ -158,7 +158,7 @@ const VIEWER_PAGE = `<!DOCTYPE html>
 html, body { height: 100%; overflow: hidden; background: #0a0a0a; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 #stage { position: fixed; inset: 0; }
 canvas { display: block; }
-.panel { position: fixed; top: 12px; left: 12px; background: rgba(17,17,17,0.9); border: 1px solid #222; border-radius: 10px; padding: 12px 14px; font-size: 0.85rem; max-width: 280px; }
+.panel { position: fixed; top: 12px; left: 12px; max-height: calc(100vh - 24px); overflow-y: auto; background: rgba(17,17,17,0.9); border: 1px solid #222; border-radius: 10px; padding: 12px 14px; font-size: 0.85rem; max-width: 280px; }
 .panel h1 { font-size: 1rem; color: #fff; margin-bottom: 8px; }
 .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
 .tabs button, .opts button { background: #1a1a1a; color: #ccc; border: 1px solid #333; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 0.8rem; }
