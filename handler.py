@@ -15,6 +15,7 @@ import runpod
 FRAME_INTERVAL = 1
 MAX_FRAMES = 200
 COLMAP_GPU_INDEX = "0"
+MAX_MODELS = 4
 
 
 def upload_to_r2(file_path, r2_key, worker_url, upload_token):
@@ -147,9 +148,14 @@ def run_colmap_sfm(image_dir, workspace_dir, use_gpu=True):
         *gpu_opts("feature_extractor", "FeatureExtraction", "SiftExtraction", use_gpu),
     ], "feature_extractor")
 
+    seq_help = subprocess.run(["colmap", "sequential_matcher", "--help"], capture_output=True, text=True)
+    seq_help = seq_help.stdout + seq_help.stderr
+    # wider overlap links more frames (helps join adjacent rooms)
+    extra = ["--SequentialMatching.overlap", "25"] if "SequentialMatching.overlap" in seq_help else []
     run_colmap_step([
         "colmap", "sequential_matcher",
         "--database_path", db_path,
+        *extra,
         *gpu_opts("sequential_matcher", "FeatureMatching", "SiftMatching", use_gpu),
     ], "sequential_matcher")
 
@@ -160,19 +166,25 @@ def run_colmap_sfm(image_dir, workspace_dir, use_gpu=True):
         "--output_path", sparse_dir,
     ], "mapper", timeout=1200)
 
-    model_dir = os.path.join(sparse_dir, "0")
-    if not os.path.isdir(model_dir):
-        dirs = [d for d in os.listdir(sparse_dir) if os.path.isdir(os.path.join(sparse_dir, d))]
-        if dirs:
-            model_dir = os.path.join(sparse_dir, dirs[0])
-        else:
-            raise RuntimeError("COLMAP reconstruction failed: no model produced in sparse/")
+    # COLMAP writes one sub-model per disconnected reconstruction (e.g. one per room).
+    # Keep every reasonably large one, biggest first.
+    models = []
+    for d in os.listdir(sparse_dir):
+        p = os.path.join(sparse_dir, d)
+        imgs = os.path.join(p, "images.bin")
+        if os.path.isdir(p) and os.path.isfile(imgs):
+            models.append((os.path.getsize(imgs), p))
+    if not models:
+        raise RuntimeError("COLMAP reconstruction failed: no model produced in sparse/")
+    models.sort(reverse=True)
+    biggest = models[0][0]
+    keep = [p for size, p in models if size >= max(2000, biggest * 0.1)][:MAX_MODELS]
+    print(f"COLMAP produced {len(models)} models, keeping {len(keep)}", flush=True)
+    return keep
 
-    return model_dir
 
-
-def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True):
-    dense_dir = os.path.join(workspace_dir, "dense")
+def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, tag=""):
+    dense_dir = os.path.join(workspace_dir, "dense" + tag)
     os.makedirs(dense_dir, exist_ok=True)
 
     run_colmap_step([
@@ -303,53 +315,75 @@ def handler(event):
         os.makedirs(colmap_dir, exist_ok=True)
 
         try:
-            sparse_model = run_colmap_sfm(frames_dir, colmap_dir, use_gpu=has_gpu)
+            sparse_models = run_colmap_sfm(frames_dir, colmap_dir, use_gpu=has_gpu)
         except (subprocess.CalledProcessError, RuntimeError) as sfm_err:
             if has_gpu:
                 print(f"GPU SFM failed, retrying on CPU: {sfm_err}", flush=True)
                 yield {"status": "sfm_gpu_failed_retrying_cpu", "error": str(sfm_err)[:200]}
                 shutil.rmtree(colmap_dir, ignore_errors=True)
                 os.makedirs(colmap_dir, exist_ok=True)
-                sparse_model = run_colmap_sfm(frames_dir, colmap_dir, use_gpu=False)
+                sparse_models = run_colmap_sfm(frames_dir, colmap_dir, use_gpu=False)
             else:
                 raise
+        stats["num_models"] = len(sparse_models)
+        yield {"status": "sfm_models", "num_models": len(sparse_models)}
 
-        sparse_ply = os.path.join(work_dir, "sparse.ply")
-        run_colmap_step([
-            "colmap", "model_converter",
-            "--input_path", sparse_model,
-            "--output_path", sparse_ply,
-            "--output_type", "PLY",
-        ], "model_converter", timeout=120)
-        stats["sparse_ply_bytes"] = os.path.getsize(sparse_ply)
-        files["sparse.ply"] = sparse_ply
-        yield {"status": "sfm_complete", "sparse_ply_bytes": stats["sparse_ply_bytes"]}
-
-        if r2_config:
-            r2_keys.update(upload_results(r2_config, {"sparse.ply": sparse_ply}))
-            update_job(r2_config, "IN_PROGRESS", stage="sfm_complete", r2_keys=r2_keys)
+        # Model 0 (largest) keeps the legacy file names; extra rooms get _1, _2, ...
+        def fname(base, i):
+            return base + ".ply" if i == 0 else f"{base}_{i}.ply"
 
         mode = "sparse_only"
-        if dense:
-            update_job(r2_config, "IN_PROGRESS", stage="running_dense_reconstruction")
-            yield {"status": "running_dense_reconstruction"}
-            fused_ply = run_colmap_dense(frames_dir, sparse_model, colmap_dir, use_gpu=has_gpu)
-            stats["fused_ply_bytes"] = os.path.getsize(fused_ply)
-            files["fused.ply"] = fused_ply
-            mode = "dense_only"
-            yield {"status": "dense_complete", "fused_ply_bytes": stats["fused_ply_bytes"]}
+        for i, sparse_model in enumerate(sparse_models):
+            sparse_ply = os.path.join(work_dir, fname("sparse", i))
+            run_colmap_step([
+                "colmap", "model_converter",
+                "--input_path", sparse_model,
+                "--output_path", sparse_ply,
+                "--output_type", "PLY",
+            ], "model_converter", timeout=120)
+            files[fname("sparse", i)] = sparse_ply
+            stats[f"sparse_ply_bytes_{i}"] = os.path.getsize(sparse_ply)
+        stats["sparse_ply_bytes"] = stats["sparse_ply_bytes_0"]
+        yield {"status": "sfm_complete", "num_models": len(sparse_models)}
 
-            if mesh:
-                update_job(r2_config, "IN_PROGRESS", stage="generating_mesh")
-                yield {"status": "generating_mesh"}
-                mesh_path = run_colmap_mesh(
-                    fused_ply, colmap_dir,
-                    depth=job_input.get("poisson_depth", 11),
-                    trim=job_input.get("poisson_trim", 5),
-                )
-                stats["mesh_ply_bytes"] = os.path.getsize(mesh_path)
-                files["meshed.ply"] = mesh_path
-                mode = "full_pipeline"
+        if r2_config:
+            r2_keys.update(upload_results(r2_config, dict(files)))
+            update_job(r2_config, "IN_PROGRESS", stage="sfm_complete", r2_keys=r2_keys)
+
+        if dense:
+            for i, sparse_model in enumerate(sparse_models):
+                update_job(r2_config, "IN_PROGRESS", stage=f"running_dense_reconstruction_{i + 1}_of_{len(sparse_models)}")
+                yield {"status": "running_dense_reconstruction", "model": i}
+                try:
+                    fused_ply = run_colmap_dense(frames_dir, sparse_model, colmap_dir, use_gpu=has_gpu, tag=str(i))
+                except Exception as e:
+                    if i == 0:
+                        raise
+                    print(f"dense for model {i} failed: {e}", flush=True)
+                    yield {"status": "dense_failed", "model": i}
+                    continue
+                stats[f"fused_ply_bytes_{i}"] = os.path.getsize(fused_ply)
+                files[fname("fused", i)] = fused_ply
+                mode = "dense_only"
+                yield {"status": "dense_complete", "model": i}
+
+                if mesh:
+                    update_job(r2_config, "IN_PROGRESS", stage=f"generating_mesh_{i + 1}_of_{len(sparse_models)}")
+                    yield {"status": "generating_mesh", "model": i}
+                    try:
+                        mesh_dir = os.path.join(colmap_dir, f"mesh{i}")
+                        os.makedirs(mesh_dir, exist_ok=True)
+                        mesh_path = run_colmap_mesh(
+                            fused_ply, mesh_dir,
+                            depth=job_input.get("poisson_depth", 11),
+                            trim=job_input.get("poisson_trim", 5),
+                        )
+                        files[fname("meshed", i)] = mesh_path
+                        mode = "full_pipeline"
+                    except Exception as e:
+                        print(f"mesh for model {i} failed: {e}", flush=True)
+            stats["fused_ply_bytes"] = stats.get("fused_ply_bytes_0")
+            stats["mesh_ply_bytes"] = os.path.getsize(files["meshed.ply"]) if files.get("meshed.ply") else None
 
         if r2_config:
             update_job(r2_config, "IN_PROGRESS", stage="uploading_results")

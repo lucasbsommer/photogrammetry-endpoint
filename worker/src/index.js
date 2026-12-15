@@ -347,9 +347,20 @@ async function main() {
   if (!res.ok || data.error) throw new Error(data.error || 'Job not found');
   const keys = {};
   for (const f of data.files) if (f.name.endsWith('.ply')) keys[f.name] = f.key;
-  const labels = { 'meshed.ply': 'Mesh (original)', 'mesh_balanced.ply': 'Mesh: balanced', 'mesh_detailed.ply': 'Mesh: detailed', 'mesh_closed.ply': 'Mesh: closed', 'fused.ply': 'Dense points', 'sparse.ply': 'Sparse points' };
-  // dense points first (most reliable), then meshes, then sparse
-  const order = ['fused.ply', 'mesh_balanced.ply', 'mesh_detailed.ply', 'mesh_closed.ply', 'meshed.ply', 'sparse.ply'].filter(n => keys[n]);
+  const rooms = new Set(Object.keys(keys).map(n => { const m = n.match(/^(?:fused|sparse|meshed)(?:_(\\d+))?\\.ply$/); return m ? Number(m[1] || 0) : null; }).filter(x => x !== null));
+  const multi = rooms.size > 1;
+  const labels = {};
+  const order = [];
+  const suffix = i => i === 0 ? '' : '_' + i;
+  const names = ['mesh_balanced.ply', 'mesh_detailed.ply', 'mesh_closed.ply'];
+  for (const i of [...rooms].sort((x, y) => x - y)) {
+    const r = multi ? 'Room ' + (i + 1) + ': ' : '';
+    const add = (n, l) => { if (keys[n]) { labels[n] = r + l; order.push(n); } };
+    add('fused' + suffix(i) + '.ply', 'dense points');
+    if (i === 0) for (const n of names) add(n, n.replace('mesh_', 'mesh ').replace('.ply', ''));
+    add('meshed' + suffix(i) + '.ply', i === 0 ? 'mesh (original)' : 'mesh');
+    add('sparse' + suffix(i) + '.ply', 'sparse');
+  }
   if (!order.length) throw new Error('No PLY files found for this job (still processing?)');
   const loader = new PLYLoader();
   const tabs = document.getElementById('tabs');
@@ -433,6 +444,35 @@ export default {
       if (!r.ok) return Response.json({ error: 'RunPod error', details: await r.text() }, { status: 502, headers: corsHeaders });
       const d = await r.json();
       return Response.json({ runpod_id: d.id, status: d.status }, { headers: corsHeaders });
+    }
+
+    // Reprocess an existing upload (new job id, reuses the stored video; no re-upload)
+    if (url.pathname.startsWith('/api/reprocess/') && request.method === 'POST') {
+      const oldId = url.pathname.replace('/api/reprocess/', '');
+      if (!/^[0-9a-f-]{36}$/.test(oldId)) {
+        return Response.json({ error: 'Bad job id' }, { status: 400, headers: corsHeaders });
+      }
+      const oldJob = await env.BUCKET.get(`jobs/${oldId}.json`);
+      if (!oldJob) return Response.json({ error: 'Job not found' }, { status: 404, headers: corsHeaders });
+      const { filename } = JSON.parse(await oldJob.text());
+      const newId = crypto.randomUUID();
+      const videoKey = `uploads/${oldId}/${filename}`;
+      const r = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
+        body: JSON.stringify({ input: {
+          video_url: `${url.origin}/api/download/${videoKey}`,
+          frame_interval: 0.25, max_frames: 400,
+          r2_upload: { worker_url: url.origin, upload_token: env.UPLOAD_TOKEN, job_id: newId },
+        } }),
+      });
+      if (!r.ok) return Response.json({ error: 'RunPod error', details: await r.text() }, { status: 502, headers: corsHeaders });
+      const d = await r.json();
+      await env.BUCKET.put(`jobs/${newId}.json`, JSON.stringify({
+        jobId: newId, runpodId: d.id, filename, reprocessOf: oldId,
+        createdAt: new Date().toISOString(), status: 'IN_QUEUE',
+      }), { httpMetadata: { contentType: 'application/json' } });
+      return Response.json({ job_id: newId, runpod_id: d.id, viewer: `${url.origin}/view/${newId}` }, { headers: corsHeaders });
     }
 
     // Remesh run status
