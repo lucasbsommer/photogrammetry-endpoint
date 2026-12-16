@@ -191,7 +191,7 @@ def run_colmap_sfm(image_dir, workspace_dir, use_gpu=True):
     return keep
 
 
-def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, tag=""):
+def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, tag="", pm_timeout=900):
     dense_dir = os.path.join(workspace_dir, "dense" + tag)
     os.makedirs(dense_dir, exist_ok=True)
 
@@ -208,7 +208,7 @@ def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, t
         "colmap", "patch_match_stereo",
         "--workspace_path", dense_dir,
         *(["--PatchMatchStereo.gpu_index", COLMAP_GPU_INDEX] if use_gpu else []),
-    ], "patch_match_stereo", timeout=1800)
+    ], "patch_match_stereo", timeout=pm_timeout)
 
     fused_path = os.path.join(dense_dir, "fused.ply")
     run_colmap_step([
@@ -368,13 +368,20 @@ def handler(event):
                 except Exception as e:
                     if i == 0:
                         raise
-                    err_tail = (getattr(e, "stderr", None) or str(e))[-300:]
+                    raw = getattr(e, "stderr", None) or str(e)
+                    err_tail = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw))[-300:]
                     print(f"dense for model {i} failed: {err_tail}", flush=True)
                     yield {"status": "dense_failed", "model": i, "error": err_tail}
                     continue
                 stats[f"fused_ply_bytes_{i}"] = os.path.getsize(fused_ply)
                 files[fname("fused", i)] = fused_ply
                 mode = "dense_only"
+                if r2_config:  # upload right away so a later failure cannot lose finished rooms
+                    try:
+                        r2_keys.update(upload_results(r2_config, {fname("fused", i): fused_ply}))
+                        update_job(r2_config, "IN_PROGRESS", stage=f"dense_{i + 1}_uploaded", r2_keys=r2_keys)
+                    except Exception as up_err:
+                        print(f"early upload failed: {up_err}", flush=True)
                 yield {"status": "dense_complete", "model": i}
 
                 if mesh:
