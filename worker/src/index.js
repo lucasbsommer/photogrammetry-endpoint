@@ -360,6 +360,27 @@ const skey = () => 'scale:' + jobId + ':' + current;
 const mkey = () => 'meas:' + jobId + ':' + current;
 function loadScale() { scale = Number(localStorage.getItem(skey())) || 1; }
 const calibrated = () => !!localStorage.getItem(skey());
+// Server-side scale (R2) is the source of truth; localStorage is a cache/fallback.
+function applyServerScales(map) {
+  for (const [model, f] of Object.entries(map || {})) {
+    if (Number(f) > 0) localStorage.setItem('scale:' + jobId + ':' + model, String(f));
+  }
+  loadScale();
+}
+async function fetchServerScales() {
+  try {
+    const r = await fetch('/api/scale/' + jobId, { cache: 'no-store' });
+    if (r.ok) applyServerScales((await r.json()).scales);
+  } catch (e) { console.warn('scale fetch failed, using local cache', e); }
+}
+async function saveServerScale(model, f) {
+  try {
+    const r = await fetch('/api/scale/' + jobId + '/' + encodeURIComponent(model), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scale: f }),
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  } catch (e) { console.warn('Could not save scale to server; kept locally only', e); }
+}
 function fmtDist(d) {
   if (!calibrated()) return d.toFixed(2) + ' units';
   const m = d * scale;
@@ -440,7 +461,7 @@ function renderMeas() {
     if (e.target.dataset.set) {
       const u = document.getElementById('unitSel').value;
       const v = Number(prompt('Real length of this line (' + u + '):'));
-      if (v > 0) { const meters = u === 'ft' ? v / 3.28084 : v; scale = meters / m.dist; localStorage.setItem(skey(), String(scale)); }
+      if (v > 0) { const meters = u === 'ft' ? v / 3.28084 : v; scale = meters / m.dist; localStorage.setItem(skey(), String(scale)); saveServerScale(current, scale); }
       return renderMeas();
     }
     selected = m; renderMeas();
@@ -533,6 +554,7 @@ async function main() {
   const res = await fetch('/api/files/' + jobId);
   const data = await res.json();
   if (!res.ok || data.error) throw new Error(data.error || 'Job not found');
+  await fetchServerScales();
   const keys = {};
   for (const f of data.files) if (f.name.endsWith('.ply')) keys[f.name] = f.key;
   const rooms = new Set(Object.keys(keys).map(n => { const m = n.match(/^fused(?:_(\\d+))?\\.ply$/); return m ? Number(m[1] || 0) : null; }).filter(x => x !== null));
@@ -612,6 +634,45 @@ export default {
       const listed = await env.BUCKET.list({ prefix: `results/${jobId}/` });
       const files = listed.objects.map(o => ({ name: o.key.split('/').pop(), key: o.key, size: o.size }));
       return Response.json({ files }, { headers: { 'Cache-Control': 'no-store', ...corsHeaders } });
+    }
+
+    // Scale calibration shared across viewers: scale/{jobId}.json = { "<model>": factor }
+    if (url.pathname.startsWith('/api/scale/')) {
+      const parts = url.pathname.replace('/api/scale/', '').split('/').filter(Boolean);
+      const jobId = parts[0];
+      if (!jobId || !/^[0-9a-f-]{36}$/.test(jobId) || parts.length > 2) {
+        return Response.json({ error: 'Bad job id' }, { status: 400, headers: corsHeaders });
+      }
+      const skey = `scale/${jobId}.json`;
+      const readAll = async () => {
+        const o = await env.BUCKET.get(skey);
+        return o ? JSON.parse(await o.text()) : {};
+      };
+      const noStore = { 'Cache-Control': 'no-store', ...corsHeaders };
+      if (request.method === 'GET') {
+        const all = await readAll();
+        if (parts.length === 1) return Response.json({ scales: all }, { headers: noStore });
+        const model = decodeURIComponent(parts[1]);
+        if (!(model in all)) return Response.json({ error: 'Not calibrated' }, { status: 404, headers: noStore });
+        return Response.json({ model, scale: all[model] }, { headers: noStore });
+      }
+      if (request.method === 'PUT' && parts.length === 2) {
+        const model = decodeURIComponent(parts[1]);
+        if (!/^[\w.-]{1,100}$/.test(model)) {
+          return Response.json({ error: 'Bad model name' }, { status: 400, headers: corsHeaders });
+        }
+        let body;
+        try { body = await request.json(); } catch { body = null; }
+        const f = Number(body && body.scale);
+        if (!Number.isFinite(f) || f <= 0 || f > 1e9) {
+          return Response.json({ error: 'scale must be a positive number' }, { status: 400, headers: corsHeaders });
+        }
+        const all = await readAll();
+        all[model] = f;
+        await env.BUCKET.put(skey, JSON.stringify(all), { httpMetadata: { contentType: 'application/json' } });
+        return Response.json({ ok: true, model, scale: f }, { headers: corsHeaders });
+      }
+      return Response.json({ error: 'Method not allowed' }, { status: 405, headers: corsHeaders });
     }
 
     // Re-mesh an existing job from its stored dense point cloud (no re-upload)
