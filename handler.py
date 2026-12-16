@@ -8,9 +8,13 @@ import os
 import subprocess
 import shutil
 import tempfile
+import re
 import time
 import requests
+import json
 import runpod
+
+import analyze
 
 FRAME_INTERVAL = 1
 MAX_FRAMES = 200
@@ -275,10 +279,91 @@ def remesh(job_input):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def fetch_optional_json(url):
+    """GET a JSON file from the Worker; None on any failure (404 etc.)."""
+    try:
+        r = requests.get(url, timeout=60)
+        return r.json() if r.ok else None
+    except Exception:
+        return None
+
+
+def export_cameras(sparse_model, out_path):
+    """Write camera centers + world up-vectors of a sparse model to JSON (for gravity estimation)."""
+    txt_dir = tempfile.mkdtemp(prefix="cams_")
+    try:
+        run_colmap_step([
+            "colmap", "model_converter", "--input_path", sparse_model,
+            "--output_path", txt_dir, "--output_type", "TXT",
+        ], "model_converter_txt", timeout=120)
+        cams = analyze.read_camera_poses(os.path.join(txt_dir, "images.txt"))
+        with open(out_path, "w") as f:
+            json.dump(cams, f)
+        return out_path
+    finally:
+        shutil.rmtree(txt_dir, ignore_errors=True)
+
+
+def layout_for(fused_path, cameras_path, model_name, scale_map):
+    cams = None
+    if cameras_path and os.path.isfile(cameras_path):
+        with open(cameras_path) as f:
+            cams = json.load(f)
+    m = (scale_map or {}).get(model_name)
+    return analyze.analyze_file(fused_path, cams, model_name, float(m) if m else None)
+
+
+def run_analyze(job_input):
+    """Re-run plane detection / wall-to-wall dimensions on stored fused*.ply files (no SfM / dense)."""
+    cfg = job_input["analyze"]
+    job_id = cfg["job_id"]
+    worker_url = cfg["worker_url"]
+    token = cfg["upload_token"]
+    r2_config = {"worker_url": worker_url, "upload_token": token, "job_id": job_id}
+    work_dir = tempfile.mkdtemp(prefix="analyze_")
+    try:
+        listing = fetch_optional_json(f"{worker_url}/api/files/{job_id}") or {}
+        names = {f["name"] for f in listing.get("files", [])}
+        fused = sorted(n for n in names if re.fullmatch(r"fused(_\d+)?\.ply", n))
+        if not fused:
+            yield {"error": "No fused*.ply found for this job"}
+            return
+        scale_map = (fetch_optional_json(f"{worker_url}/api/scale/{job_id}") or {}).get("scales") or {}
+        keys = {}
+        for name in fused:
+            suffix = name[len("fused"):-len(".ply")]
+            ply = os.path.join(work_dir, name)
+            download_video(f"{worker_url}/api/download/results/{job_id}/{name}", ply)
+            yield {"status": "analyzing", "model": name, "bytes": os.path.getsize(ply)}
+            cam_name = f"cameras{suffix}.json"
+            cam_path = None
+            if cam_name in names:
+                cam_path = os.path.join(work_dir, cam_name)
+                download_video(f"{worker_url}/api/download/results/{job_id}/{cam_name}", cam_path)
+            t0 = time.time()
+            layout = layout_for(ply, cam_path, name, scale_map)
+            layout["stats"] = {**layout.get("stats", {}), "seconds": round(time.time() - t0, 1),
+                               "cameras": bool(cam_path)}
+            out = os.path.join(work_dir, f"layout{suffix}.json")
+            with open(out, "w") as f:
+                json.dump(layout, f)
+            keys.update(upload_results(r2_config, {f"layout{suffix}.json": out}))
+            yield {"status": "layout_done", "model": name, "planes": len(layout.get("planes", [])),
+                   "dimensions": len(layout.get("dimensions", []))}
+        yield {"status": "complete", "mode": "analyze", "r2_keys": keys}
+    except Exception as e:
+        yield {"error": f"analyze failed: {str(e)[:500]}"}
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def handler(event):
     job_input = event.get("input", {})
     if job_input.get("remesh"):
         yield from remesh(job_input)
+        return
+    if job_input.get("analyze"):
+        yield from run_analyze(job_input)
         return
     video_url = job_input.get("video_url")
     frame_interval = job_input.get("frame_interval", FRAME_INTERVAL)
@@ -351,6 +436,11 @@ def handler(event):
                 "--output_type", "PLY",
             ], "model_converter", timeout=120)
             files[fname("sparse", i)] = sparse_ply
+            try:
+                cams_path = os.path.join(work_dir, fname("cameras", i).replace(".ply", ".json"))
+                files[os.path.basename(cams_path)] = export_cameras(sparse_model, cams_path)
+            except Exception as cam_err:
+                print(f"camera export failed for model {i}: {cam_err}", flush=True)
             stats[f"sparse_ply_bytes_{i}"] = os.path.getsize(sparse_ply)
         stats["sparse_ply_bytes"] = stats["sparse_ply_bytes_0"]
         yield {"status": "sfm_complete", "num_models": len(sparse_models)}
@@ -383,6 +473,24 @@ def handler(event):
                     except Exception as up_err:
                         print(f"early upload failed: {up_err}", flush=True)
                 yield {"status": "dense_complete", "model": i}
+
+                if job_input.get("analyze_layout", True):
+                    try:
+                        cam_json = files.get(fname("cameras", i).replace(".ply", ".json"))
+                        scale_map = {}
+                        if r2_config:
+                            scale_map = (fetch_optional_json(f"{r2_config['worker_url']}/api/scale/{r2_config['job_id']}") or {}).get("scales") or {}
+                        layout = layout_for(fused_ply, cam_json, fname("fused", i), scale_map)
+                        lpath = os.path.join(work_dir, fname("layout", i).replace(".ply", ".json"))
+                        with open(lpath, "w") as lf:
+                            json.dump(layout, lf)
+                        files[os.path.basename(lpath)] = lpath
+                        if r2_config:
+                            r2_keys.update(upload_results(r2_config, {os.path.basename(lpath): lpath}))
+                        yield {"status": "layout_complete", "model": i, "planes": len(layout.get("planes", []))}
+                    except Exception as lay_err:  # never fail the job over layout analysis
+                        print(f"layout analysis for model {i} failed: {lay_err}", flush=True)
+                        yield {"status": "layout_failed", "model": i, "error": str(lay_err)[:200]}
 
                 if mesh:
                     update_job(r2_config, "IN_PROGRESS", stage=f"generating_mesh_{i + 1}_of_{len(sparse_models)}")
