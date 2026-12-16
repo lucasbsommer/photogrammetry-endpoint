@@ -201,7 +201,7 @@ def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, t
         "--input_path", sparse_model_dir,
         "--output_path", dense_dir,
         "--output_type", "COLMAP",
-        "--max_image_size", "1600",   # smaller than default: much faster dense stereo, plenty for room measurements
+        "--max_image_size", "1200",   # smaller than default: much faster dense stereo, plenty for room measurements
     ], "image_undistorter")
 
     run_colmap_step([
@@ -364,7 +364,7 @@ def handler(event):
                 update_job(r2_config, "IN_PROGRESS", stage=f"running_dense_reconstruction_{i + 1}_of_{len(sparse_models)}")
                 yield {"status": "running_dense_reconstruction", "model": i}
                 try:
-                    fused_ply = run_colmap_dense(frames_dir, sparse_model, colmap_dir, use_gpu=has_gpu, tag=str(i))
+                    fused_ply = run_colmap_dense(frames_dir, sparse_model, colmap_dir, use_gpu=has_gpu, tag=str(i), pm_timeout=2400 if i == 0 else 1200)
                 except Exception as e:
                     if i == 0:
                         raise
