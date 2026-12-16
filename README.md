@@ -1,48 +1,36 @@
 # Photogrammetry RunPod Endpoint
 
-Video-to-3D reconstruction via COLMAP + OpenMVS on RunPod Serverless.
+Video-to-3D reconstruction (COLMAP, GPU) on RunPod Serverless, with a Cloudflare Worker front end (upload page, R2 storage, 3D viewer with measurement tool).
 
-## Pipeline
+## Flow
 
-1. Download video from URL
-2. Extract frames (FFmpeg, 1fps default)
-3. COLMAP Structure-from-Motion (GPU-accelerated SIFT)
-4. COLMAP image undistortion
-5. OpenMVS dense point cloud + mesh reconstruction + texturing
-6. Return OBJ/PLY output
+Browser → Worker (`worker/`) → R2 (video) → RunPod `handler.py` → R2 (PLY results via Worker `/api/result`) → Worker viewer.
+
+## Pipeline (handler.py)
+
+1. Download video, extract frames (FFmpeg)
+2. COLMAP SfM (sequential matching, GPU with CPU fallback); each disconnected sub-model is kept as one room
+3. Dense reconstruction per room (uploaded as soon as each finishes)
+4. Optional Poisson mesh (`mesh: true`) and `remesh` mode that re-meshes a stored `fused.ply`
 
 ## Input
 
 ```json
-{
-  "input": {
-    "video_url": "https://example.com/video.mp4",
-    "frame_interval": 1,
-    "max_frames": 200,
-    "skip_openmvs": false
-  }
-}
+{ "input": { "video_url": "...", "frame_interval": 1, "max_frames": 200,
+             "dense": true, "mesh": false,
+             "r2_upload": { "worker_url": "...", "upload_token": "...", "job_id": "..." } } }
 ```
 
-- `video_url` (required): direct download link to video
-- `frame_interval`: seconds between extracted frames (default 1)
-- `max_frames`: cap on frame count (default 200)
-- `skip_openmvs`: if true, returns sparse COLMAP point cloud only
+Remesh: `{ "input": { "remesh": { "job_id": "...", "worker_url": "...", "upload_token": "..." } } }`
 
-## Build
+## Worker (worker/)
 
-Image builds via GitHub Actions on push to main. Uses NVIDIA CUDA 12.2 base with COLMAP 3.9.1 and OpenMVS 2.3.0.
+- Routes: `/` upload page, `/view/<job>` viewer, `/api/upload`, `/api/status`, `/api/files`, `/api/remesh`, `/api/reprocess`, `/api/download`, plus token-authenticated `/api/result` and `/api/job` for the handler.
+- Setup: create R2 bucket `photogrammetry`; `wrangler secret put RUNPOD_API_KEY` and `UPLOAD_TOKEN`; `cd worker && npm install && npm run deploy`.
 
-## RunPod Endpoint
+## Docker image
 
-GPU: RTX 4090 or A5000 (24GB VRAM recommended).
-Idle timeout: 5 min. Max workers: 1 (adjust as needed).
-
-## Docker Image
-
-`ghcr.io/lucasbsommer/photogrammetry-endpoint:latest`
-
-Built automatically via GitHub Actions on push to main.
+`ghcr.io/lucasbsommer/photogrammetry-endpoint:latest`, built by GitHub Actions on push to main (base: `colmap/colmap`).
 
 ## Auto-measurement (`analyze`)
 
