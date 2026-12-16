@@ -1,18 +1,65 @@
 """
 RunPod Serverless Handler: Video-to-3D Photogrammetry (v1 - COLMAP only)
 Pipeline: Video -> Frames (FFmpeg) -> COLMAP SfM -> Dense reconstruction -> PLY output
+Results are uploaded to Cloudflare R2 via the upload Worker.
 """
 
 import os
 import subprocess
 import shutil
 import tempfile
+import time
 import requests
 import runpod
 
 FRAME_INTERVAL = 1
 MAX_FRAMES = 200
 COLMAP_GPU_INDEX = "0"
+MAX_MODELS = 4
+
+
+def upload_to_r2(file_path, r2_key, worker_url, upload_token):
+    with open(file_path, "rb") as f:
+        resp = requests.put(
+            f"{worker_url}/api/result/{r2_key}",
+            data=f,
+            headers={
+                "Authorization": f"Bearer {upload_token}",
+                "Content-Type": "application/octet-stream",
+            },
+            timeout=600,
+        )
+        resp.raise_for_status()
+    return r2_key
+
+
+def update_job(r2_config, status, **fields):
+    """Merge status fields into jobs/{job_id}.json in R2 via the Worker. Never raises."""
+    if not r2_config:
+        return
+    try:
+        resp = requests.put(
+            f"{r2_config['worker_url']}/api/job/{r2_config['job_id']}",
+            json={"status": status, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields},
+            headers={"Authorization": f"Bearer {r2_config['upload_token']}"},
+            timeout=60,
+        )
+        if not resp.ok:
+            print(f"update_job HTTP {resp.status_code}: {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"update_job failed: {e}", flush=True)
+
+
+def upload_results(r2_config, files):
+    """Upload {name: local_path} to results/{job_id}/ and return {name: r2_key}."""
+    keys = {}
+    job_id = r2_config["job_id"]
+    for name, path in files.items():
+        if path and os.path.isfile(path):
+            keys[name] = upload_to_r2(
+                path, f"results/{job_id}/{name}",
+                r2_config["worker_url"], r2_config["upload_token"])
+    return keys
 
 
 def download_video(url, dest_path):
@@ -41,174 +88,350 @@ def extract_frames(video_path, output_dir, interval=FRAME_INTERVAL, max_frames=M
     return len(frames)
 
 
-def run_colmap_sfm(image_dir, workspace_dir):
+def check_gpu():
+    """Check if CUDA GPU is available for COLMAP."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            gpu_info = result.stdout.strip()
+            print(f"GPU detected: {gpu_info}", flush=True)
+            return True
+        print(f"nvidia-smi failed (rc={result.returncode}): {result.stderr[:200]}", flush=True)
+        return False
+    except Exception as e:
+        print(f"GPU check failed: {e}", flush=True)
+        return False
+
+
+def run_colmap_step(cmd, step_name, timeout=600):
+    """Run a single COLMAP command with logging. Returns (success, stderr)."""
+    print(f"COLMAP {step_name}: {' '.join(cmd)}", flush=True)
+    t0 = time.time()
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        elapsed = time.time() - t0
+        if result.returncode != 0:
+            print(f"COLMAP {step_name} FAILED (rc={result.returncode}, {elapsed:.1f}s): {result.stderr[-500:]}", flush=True)
+            raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
+        print(f"COLMAP {step_name} OK ({elapsed:.1f}s)", flush=True)
+        return result
+    except subprocess.TimeoutExpired:
+        print(f"COLMAP {step_name} TIMEOUT after {timeout}s", flush=True)
+        raise
+
+
+def gpu_opts(subcommand, new_prefix, old_prefix, use_gpu=True):
+    """COLMAP >=3.12 renamed Sift{Extraction,Matching}.* to Feature{Extraction,Matching}.*; pick whichever this build accepts."""
+    help_text = subprocess.run(["colmap", subcommand, "--help"], capture_output=True, text=True)
+    help_text = help_text.stdout + help_text.stderr
+    prefix = new_prefix if f"{new_prefix}.use_gpu" in help_text else old_prefix
+    opts = [f"--{prefix}.use_gpu", "1" if use_gpu else "0"]
+    if use_gpu:
+        opts += [f"--{prefix}.gpu_index", COLMAP_GPU_INDEX]
+    return opts
+
+
+def run_colmap_sfm(image_dir, workspace_dir, use_gpu=True):
     db_path = os.path.join(workspace_dir, "database.db")
     sparse_dir = os.path.join(workspace_dir, "sparse")
     os.makedirs(sparse_dir, exist_ok=True)
 
-    subprocess.run([
+    gpu_flag = "1" if use_gpu else "0"
+
+    run_colmap_step([
         "colmap", "feature_extractor",
         "--database_path", db_path,
         "--image_path", image_dir,
         "--ImageReader.single_camera", "1",
-        "--SiftExtraction.use_gpu", "1",
-        "--SiftExtraction.gpu_index", COLMAP_GPU_INDEX,
-    ], check=True, capture_output=True, text=True, timeout=600)
+        *gpu_opts("feature_extractor", "FeatureExtraction", "SiftExtraction", use_gpu),
+    ], "feature_extractor")
 
-    subprocess.run([
+    # Sequential matching is fast; rooms that COLMAP cannot link stay as separate models (accepted).
+    run_colmap_step([
         "colmap", "sequential_matcher",
         "--database_path", db_path,
-        "--SiftMatching.use_gpu", "1",
-        "--SiftMatching.gpu_index", COLMAP_GPU_INDEX,
-    ], check=True, capture_output=True, text=True, timeout=600)
+        *gpu_opts("sequential_matcher", "FeatureMatching", "SiftMatching", use_gpu),
+    ], "sequential_matcher")
 
-    subprocess.run([
+    mapper_cmd = [
         "colmap", "mapper",
         "--database_path", db_path,
         "--image_path", image_dir,
         "--output_path", sparse_dir,
-    ], check=True, capture_output=True, text=True, timeout=1200)
+    ]
+    try:
+        # more permissive registration so weakly-connected frames still join the main model
+        run_colmap_step(mapper_cmd + [
+            "--Mapper.abs_pose_min_num_inliers", "15",
+            "--Mapper.abs_pose_min_inlier_ratio", "0.15",
+            "--Mapper.min_num_matches", "10",
+        ], "mapper", timeout=1500)
+    except subprocess.CalledProcessError as e:
+        print(f"mapper with tuned options failed ({(e.stderr or '')[-200:]}); retrying with defaults", flush=True)
+        shutil.rmtree(sparse_dir, ignore_errors=True)
+        os.makedirs(sparse_dir, exist_ok=True)
+        run_colmap_step(mapper_cmd, "mapper", timeout=1500)
 
-    model_dir = os.path.join(sparse_dir, "0")
-    if not os.path.isdir(model_dir):
-        dirs = [d for d in os.listdir(sparse_dir) if os.path.isdir(os.path.join(sparse_dir, d))]
-        if dirs:
-            model_dir = os.path.join(sparse_dir, dirs[0])
-        else:
-            raise RuntimeError("COLMAP reconstruction failed: no model produced")
+    # COLMAP writes one sub-model per disconnected reconstruction (e.g. one per room).
+    # Keep every reasonably large one, biggest first.
+    models = []
+    for d in os.listdir(sparse_dir):
+        p = os.path.join(sparse_dir, d)
+        imgs = os.path.join(p, "images.bin")
+        if os.path.isdir(p) and os.path.isfile(imgs):
+            models.append((os.path.getsize(imgs), p))
+    if not models:
+        raise RuntimeError("COLMAP reconstruction failed: no model produced in sparse/")
+    models.sort(reverse=True)
+    biggest = models[0][0]
+    keep = [p for size, p in models if size >= max(2000, biggest * 0.1)][:MAX_MODELS]
+    print(f"COLMAP produced {len(models)} models, keeping {len(keep)}", flush=True)
+    return keep
 
-    return model_dir
 
-
-def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir):
-    dense_dir = os.path.join(workspace_dir, "dense")
+def run_colmap_dense(image_dir, sparse_model_dir, workspace_dir, use_gpu=True, tag="", pm_timeout=900):
+    dense_dir = os.path.join(workspace_dir, "dense" + tag)
     os.makedirs(dense_dir, exist_ok=True)
 
-    # Undistort images
-    subprocess.run([
+    run_colmap_step([
         "colmap", "image_undistorter",
         "--image_path", image_dir,
         "--input_path", sparse_model_dir,
         "--output_path", dense_dir,
         "--output_type", "COLMAP",
-    ], check=True, capture_output=True, text=True, timeout=600)
+        "--max_image_size", "1200",   # smaller than default: much faster dense stereo, plenty for room measurements
+    ], "image_undistorter")
 
-    # Patch match stereo (GPU-accelerated dense reconstruction)
-    subprocess.run([
+    run_colmap_step([
         "colmap", "patch_match_stereo",
         "--workspace_path", dense_dir,
-        "--PatchMatchStereo.gpu_index", COLMAP_GPU_INDEX,
-    ], check=True, capture_output=True, text=True, timeout=1800)
+        *(["--PatchMatchStereo.gpu_index", COLMAP_GPU_INDEX] if use_gpu else []),
+    ], "patch_match_stereo", timeout=pm_timeout)
 
-    # Stereo fusion to point cloud
     fused_path = os.path.join(dense_dir, "fused.ply")
-    subprocess.run([
+    run_colmap_step([
         "colmap", "stereo_fusion",
         "--workspace_path", dense_dir,
         "--output_path", fused_path,
-    ], check=True, capture_output=True, text=True, timeout=600)
+    ], "stereo_fusion")
 
     return fused_path
 
 
-def run_colmap_mesh(fused_ply, workspace_dir):
+def run_colmap_mesh(fused_ply, workspace_dir, depth=11, trim=5, point_weight=1):
+    """Poisson mesh. Defaults are looser than COLMAP's (trim=10) so sparse
+    walls/ceilings are not trimmed away, which left only the floor."""
     mesh_path = os.path.join(workspace_dir, "meshed.ply")
 
-    subprocess.run([
+    run_colmap_step([
         "colmap", "poisson_mesher",
         "--input_path", fused_ply,
         "--output_path", mesh_path,
-    ], check=True, capture_output=True, text=True, timeout=600)
+        "--PoissonMeshing.depth", str(depth),
+        "--PoissonMeshing.trim", str(trim),
+        "--PoissonMeshing.point_weight", str(point_weight),
+    ], "poisson_mesher")
 
     return mesh_path
 
 
+REMESH_VARIANTS = {
+    # name: (depth, trim, point_weight)
+    "mesh_balanced.ply": (10, 6, 1),
+    "mesh_detailed.ply": (11, 4, 1),
+    "mesh_closed.ply": (10, 2, 2),
+}
+
+
+def remesh(job_input):
+    """Re-run Poisson meshing on an existing job's fused.ply (no video / SfM / dense)."""
+    cfg = job_input["remesh"]
+    job_id = cfg["job_id"]
+    worker_url = cfg["worker_url"]
+    token = cfg["upload_token"]
+    work_dir = tempfile.mkdtemp(prefix="remesh_")
+    try:
+        fused = os.path.join(work_dir, "fused.ply")
+        download_video(f"{worker_url}/api/download/results/{job_id}/fused.ply", fused)
+        yield {"status": "fused_downloaded", "bytes": os.path.getsize(fused)}
+        r2_config = {"worker_url": worker_url, "upload_token": token, "job_id": job_id}
+        keys = {}
+        for name, (depth, trim, weight) in REMESH_VARIANTS.items():
+            out_dir = os.path.join(work_dir, name.replace(".ply", ""))
+            os.makedirs(out_dir, exist_ok=True)
+            try:
+                path = run_colmap_mesh(fused, out_dir, depth=depth, trim=trim, point_weight=weight)
+                path_named = os.path.join(work_dir, name)
+                shutil.move(path, path_named)
+                keys.update(upload_results(r2_config, {name: path_named}))
+                yield {"status": "variant_done", "variant": name, "bytes": os.path.getsize(path_named) if os.path.exists(path_named) else None}
+            except Exception as e:
+                print(f"remesh variant {name} failed: {e}", flush=True)
+                yield {"status": "variant_failed", "variant": name, "error": str(e)[:300]}
+        yield {"status": "complete", "mode": "remesh", "r2_keys": keys}
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def handler(event):
     job_input = event.get("input", {})
+    if job_input.get("remesh"):
+        yield from remesh(job_input)
+        return
     video_url = job_input.get("video_url")
     frame_interval = job_input.get("frame_interval", FRAME_INTERVAL)
     max_frames = job_input.get("max_frames", MAX_FRAMES)
     dense = job_input.get("dense", True)
-    mesh = job_input.get("mesh", True)
+    mesh = job_input.get("mesh", False)  # dense points only by default
+    r2_config = job_input.get("r2_upload")
 
     if not video_url:
-        return {"error": "video_url is required"}
+        update_job(r2_config, "FAILED", error="video_url is required")
+        yield {"error": "video_url is required"}
+        return
+
+    has_gpu = check_gpu()
+    yield {"status": "gpu_check", "gpu_available": has_gpu}
 
     work_dir = tempfile.mkdtemp(prefix="photogrammetry_")
+    files = {}
+    r2_keys = {}
+    stats = {}
 
     try:
+        update_job(r2_config, "IN_PROGRESS", stage="downloading_video")
         yield {"status": "downloading_video"}
         video_path = os.path.join(work_dir, "input.mp4")
         download_video(video_url, video_path)
-        video_size = os.path.getsize(video_path)
-        yield {"status": "video_downloaded", "size_bytes": video_size}
+        stats["video_bytes"] = os.path.getsize(video_path)
+        yield {"status": "video_downloaded", "size_bytes": stats["video_bytes"]}
 
+        update_job(r2_config, "IN_PROGRESS", stage="extracting_frames")
         yield {"status": "extracting_frames"}
         frames_dir = os.path.join(work_dir, "frames")
         num_frames = extract_frames(video_path, frames_dir, frame_interval, max_frames)
+        stats["num_frames"] = num_frames
         yield {"status": "frames_extracted", "num_frames": num_frames}
 
         if num_frames < 3:
-            return {"error": f"Only {num_frames} frames extracted, need at least 3"}
+            raise RuntimeError(f"Only {num_frames} frames extracted, need at least 3")
 
-        # Sparse reconstruction (SfM)
-        yield {"status": "running_sfm"}
+        update_job(r2_config, "IN_PROGRESS", stage="running_sfm")
+        yield {"status": "running_sfm", "use_gpu": has_gpu}
         colmap_dir = os.path.join(work_dir, "colmap")
         os.makedirs(colmap_dir, exist_ok=True)
-        sparse_model = run_colmap_sfm(frames_dir, colmap_dir)
 
-        # Export sparse PLY
-        sparse_ply = os.path.join(work_dir, "sparse.ply")
-        subprocess.run([
-            "colmap", "model_converter",
-            "--input_path", sparse_model,
-            "--output_path", sparse_ply,
-            "--output_type", "PLY",
-        ], check=True, capture_output=True, text=True, timeout=120)
-        yield {"status": "sfm_complete", "sparse_ply_bytes": os.path.getsize(sparse_ply)}
+        try:
+            sparse_models = run_colmap_sfm(frames_dir, colmap_dir, use_gpu=has_gpu)
+        except (subprocess.CalledProcessError, RuntimeError) as sfm_err:
+            if has_gpu:
+                print(f"GPU SFM failed, retrying on CPU: {sfm_err}", flush=True)
+                yield {"status": "sfm_gpu_failed_retrying_cpu", "error": str(sfm_err)[:200]}
+                shutil.rmtree(colmap_dir, ignore_errors=True)
+                os.makedirs(colmap_dir, exist_ok=True)
+                sparse_models = run_colmap_sfm(frames_dir, colmap_dir, use_gpu=False)
+            else:
+                raise
+        stats["num_models"] = len(sparse_models)
+        yield {"status": "sfm_models", "num_models": len(sparse_models)}
 
-        if not dense:
-            return {
-                "status": "complete",
-                "mode": "sparse_only",
-                "num_frames": num_frames,
-                "sparse_ply_bytes": os.path.getsize(sparse_ply),
-            }
+        # Model 0 (largest) keeps the legacy file names; extra rooms get _1, _2, ...
+        def fname(base, i):
+            return base + ".ply" if i == 0 else f"{base}_{i}.ply"
 
-        # Dense reconstruction
-        yield {"status": "running_dense_reconstruction"}
-        fused_ply = run_colmap_dense(frames_dir, sparse_model, colmap_dir)
-        fused_size = os.path.getsize(fused_ply)
-        yield {"status": "dense_complete", "fused_ply_bytes": fused_size}
+        mode = "sparse_only"
+        for i, sparse_model in enumerate(sparse_models):
+            sparse_ply = os.path.join(work_dir, fname("sparse", i))
+            run_colmap_step([
+                "colmap", "model_converter",
+                "--input_path", sparse_model,
+                "--output_path", sparse_ply,
+                "--output_type", "PLY",
+            ], "model_converter", timeout=120)
+            files[fname("sparse", i)] = sparse_ply
+            stats[f"sparse_ply_bytes_{i}"] = os.path.getsize(sparse_ply)
+        stats["sparse_ply_bytes"] = stats["sparse_ply_bytes_0"]
+        yield {"status": "sfm_complete", "num_models": len(sparse_models)}
 
-        if not mesh:
-            return {
-                "status": "complete",
-                "mode": "dense_only",
-                "num_frames": num_frames,
-                "fused_ply_bytes": fused_size,
-            }
+        if r2_config:
+            r2_keys.update(upload_results(r2_config, dict(files)))
+            update_job(r2_config, "IN_PROGRESS", stage="sfm_complete", r2_keys=r2_keys)
 
-        # Poisson mesh
-        yield {"status": "generating_mesh"}
-        mesh_path = run_colmap_mesh(fused_ply, colmap_dir)
-        mesh_size = os.path.getsize(mesh_path)
+        if dense:
+            for i, sparse_model in enumerate(sparse_models):
+                update_job(r2_config, "IN_PROGRESS", stage=f"running_dense_reconstruction_{i + 1}_of_{len(sparse_models)}")
+                yield {"status": "running_dense_reconstruction", "model": i}
+                try:
+                    fused_ply = run_colmap_dense(frames_dir, sparse_model, colmap_dir, use_gpu=has_gpu, tag=str(i), pm_timeout=2400 if i == 0 else 1200)
+                except Exception as e:
+                    if i == 0:
+                        raise
+                    raw = getattr(e, "stderr", None) or str(e)
+                    err_tail = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw))[-300:]
+                    print(f"dense for model {i} failed: {err_tail}", flush=True)
+                    yield {"status": "dense_failed", "model": i, "error": err_tail}
+                    continue
+                stats[f"fused_ply_bytes_{i}"] = os.path.getsize(fused_ply)
+                files[fname("fused", i)] = fused_ply
+                mode = "dense_only"
+                if r2_config:  # upload right away so a later failure cannot lose finished rooms
+                    try:
+                        r2_keys.update(upload_results(r2_config, {fname("fused", i): fused_ply}))
+                        update_job(r2_config, "IN_PROGRESS", stage=f"dense_{i + 1}_uploaded", r2_keys=r2_keys)
+                    except Exception as up_err:
+                        print(f"early upload failed: {up_err}", flush=True)
+                yield {"status": "dense_complete", "model": i}
 
-        return {
+                if mesh:
+                    update_job(r2_config, "IN_PROGRESS", stage=f"generating_mesh_{i + 1}_of_{len(sparse_models)}")
+                    yield {"status": "generating_mesh", "model": i}
+                    try:
+                        mesh_dir = os.path.join(colmap_dir, f"mesh{i}")
+                        os.makedirs(mesh_dir, exist_ok=True)
+                        mesh_path = run_colmap_mesh(
+                            fused_ply, mesh_dir,
+                            depth=job_input.get("poisson_depth", 11),
+                            trim=job_input.get("poisson_trim", 5),
+                        )
+                        files[fname("meshed", i)] = mesh_path
+                        mode = "full_pipeline"
+                    except Exception as e:
+                        print(f"mesh for model {i} failed: {e}", flush=True)
+            stats["fused_ply_bytes"] = stats.get("fused_ply_bytes_0")
+            stats["mesh_ply_bytes"] = os.path.getsize(files["meshed.ply"]) if files.get("meshed.ply") else None
+
+        if r2_config:
+            update_job(r2_config, "IN_PROGRESS", stage="uploading_results")
+            yield {"status": "uploading_results"}
+            r2_keys.update(upload_results(r2_config, files))
+
+        result = {
             "status": "complete",
-            "mode": "full_pipeline",
-            "num_frames": num_frames,
-            "fused_ply_bytes": fused_size,
-            "mesh_ply_bytes": mesh_size,
+            "mode": mode,
+            **stats,
+            "r2_keys": r2_keys if r2_keys else None,
         }
+        update_job(r2_config, "COMPLETED", stage="done", r2_keys=r2_keys, output=result)
+        yield result
 
     except subprocess.TimeoutExpired as e:
-        return {"error": f"Pipeline timeout: {str(e)[:200]}"}
+        err = f"Pipeline timeout: {str(e)[:200]}"
+        print(f"HANDLER ERROR: {err}", flush=True)
+        update_job(r2_config, "FAILED", error=err, r2_keys=r2_keys)
+        yield {"error": err, "r2_keys": r2_keys if r2_keys else None}
     except subprocess.CalledProcessError as e:
-        stderr = e.stderr[:500] if e.stderr else "no stderr"
-        return {"error": f"Pipeline failed: {e.cmd[0] if e.cmd else 'unknown'} - {stderr}"}
+        stderr = e.stderr[-500:] if e.stderr else "no stderr"
+        err = f"Pipeline failed at {e.cmd[0] if e.cmd else 'unknown'}: {stderr}"
+        print(f"HANDLER ERROR: {err}", flush=True)
+        update_job(r2_config, "FAILED", error=err, r2_keys=r2_keys)
+        yield {"error": err, "r2_keys": r2_keys if r2_keys else None}
     except Exception as e:
-        return {"error": f"Unexpected error: {str(e)[:500]}"}
+        err = f"Unexpected error: {str(e)[:500]}"
+        print(f"HANDLER ERROR: {err}", flush=True)
+        update_job(r2_config, "FAILED", error=err, r2_keys=r2_keys)
+        yield {"error": err, "r2_keys": r2_keys if r2_keys else None}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
