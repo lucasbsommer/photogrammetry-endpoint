@@ -31,3 +31,13 @@ Remesh: `{ "input": { "remesh": { "job_id": "...", "worker_url": "...", "upload_
 ## Docker image
 
 `ghcr.io/lucasbsommer/photogrammetry-endpoint:latest`, built by GitHub Actions on push to main (base: `colmap/colmap`).
+
+## Auto-measurement (`analyze`)
+
+After dense reconstruction the handler exports `cameras*.json` (camera centers and up-vectors) and runs plane detection (`analyze.py`, numpy + scipy), writing `layout*.json` next to each `fused*.ply` in R2: planes (wall/floor/ceiling/other), wall-to-wall distances and floor-to-ceiling height, all in model units. Re-run it on a stored job without SfM/dense:
+
+```json
+{ "input": { "analyze": { "job_id": "...", "worker_url": "https://upload.bosspdx.com", "upload_token": "..." } } }
+```
+
+The Worker exposes this as `POST /api/analyze/{job}`; the viewer draws planes and dimension labels from `layout.json`. If `/api/scale/{job}` has a calibration for the model it is recorded in `scale.m_per_unit`; otherwise distances stay in COLMAP units. Synthetic test: `python3 tests/test_analyze.py`.

@@ -197,6 +197,12 @@ select { background:#1a1a1a; color:#ccc; border:1px solid #333; border-radius:6p
     <button id="measClear">Clear</button>
     <select id="unitSel"><option value="ft">ft</option><option value="m">m</option></select>
   </div>
+  <div class="opts">
+    <button id="planesBtn">Planes</button>
+    <button id="dimsBtn">Room dimensions</button>
+    <button id="analyzeBtn" style="display:none">Run auto-analysis</button>
+  </div>
+  <div class="info" id="layoutInfo" style="display:none;margin-bottom:6px"></div>
   <div class="info" id="measInfo" style="display:none;margin-bottom:6px"></div>
   <div class="info" id="info"></div>
   <div class="info" style="margin-top:6px">Drag: rotate. Right-drag or two fingers: pan. Scroll or pinch: zoom.</div>
@@ -299,6 +305,7 @@ function frame(name) {
   const c = m.box.getCenter(new THREE.Vector3());
   const size = m.box.getSize(new THREE.Vector3()).length();
   m.object.position.set(-c.x, -c.y, -c.z);
+  if (m.layout) m.layout.group.position.copy(m.object.position);
   m.size = size;
   if (m.isPoints) m.object.material.size = size * 0.002 * Number(document.getElementById('ptSize').value);
   return size;
@@ -320,6 +327,7 @@ function show(name) {
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.n === name));
   applyWire();
   sync();
+  if (typeof syncLayout === 'function') syncLayout();
 }
 
 function applyWire() {
@@ -491,6 +499,7 @@ function pickMarker(ev) {
 }
 // keep markers a constant size on screen, update labels each frame
 function updateOverlay() {
+  updateLayoutLabels();
   const w = innerWidth, h = innerHeight, v = new THREE.Vector3();
   for (const m of list()) {
     for (const e of [m.a, m.b]) if (e) e.mesh.scale.setScalar(camera.position.distanceTo(e.mesh.position) * 0.008 * (m === selected ? 1.4 : 1));
@@ -550,6 +559,127 @@ addEventListener('resize', () => {
 });
 (function loop() { requestAnimationFrame(loop); controls.update(); updateOverlay(); renderer.render(scene, camera); })();
 
+
+// ---- Auto layout: detected planes + wall-to-wall dimensions (from layout.json in R2) ----
+const PLANE_COLORS = { floor: 0x3ddc84, ceiling: 0xb48cff, wall: 0x4a9eff, other: 0x888888 };
+let planesOn = false, dimsOn = false;
+const layoutInfo = document.getElementById('layoutInfo');
+function buildLayout(name, L) {
+  const m = models[name];
+  if (m.layout) { group.remove(m.layout.group); m.layout.dims.forEach(d => d.label.remove()); m.layout = null; }
+  if (!L || !L.planes) return;
+  const g = new THREE.Group();
+  g.position.copy(m.object.position);
+  const planeObjs = [], dims = [];
+  const V = a => new THREE.Vector3(a[0], a[1], a[2]);
+  for (const p of L.planes) {
+    if (!p.boundary || p.boundary.length < 3) continue;
+    const o = V(p.frame.origin), u = V(p.frame.u), v = V(p.frame.v);
+    const pts = p.boundary.map(b => o.clone().addScaledVector(u, b[0]).addScaledVector(v, b[1]));
+    const pos = [];
+    for (let i = 1; i < pts.length - 1; i++) for (const q of [pts[0], pts[i], pts[i + 1]]) pos.push(q.x, q.y, q.z);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    const col = PLANE_COLORS[p.type] || PLANE_COLORS.other;
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }));
+    mesh.renderOrder = 5;
+    const edge = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.8 }));
+    mesh.add(edge);
+    mesh.visible = false;
+    g.add(mesh); planeObjs.push(mesh);
+  }
+  for (const d of (L.dimensions || [])) {
+    if (!d.p0 || !d.p1) continue;
+    const low = d.conf < 0.5;
+    const geo = new THREE.BufferGeometry().setFromPoints([V(d.p0), V(d.p1)]);
+    const mat = low ? new THREE.LineDashedMaterial({ color: 0xff9f1a, dashSize: (L.scene_size || 1) * 0.01, gapSize: (L.scene_size || 1) * 0.008, depthTest: false })
+                    : new THREE.LineBasicMaterial({ color: 0xff9f1a, depthTest: false });
+    const ln = new THREE.Line(geo, mat);
+    if (low) ln.computeLineDistances();
+    ln.renderOrder = 998; ln.frustumCulled = false; ln.visible = false;
+    g.add(ln);
+    const label = document.createElement('div');
+    label.style.cssText = 'position:absolute;transform:translate(-50%,-130%);background:rgba(10,10,10,.85);color:#ff9f1a;border:1px solid #7a4d00;border-radius:5px;padding:1px 6px;font:600 12px -apple-system,sans-serif;white-space:nowrap;display:none';
+    labelLayer.appendChild(label);
+    dims.push({ d, ln, label, mid: V(d.p0).add(V(d.p1)).multiplyScalar(0.5), low });
+  }
+  group.add(g);
+  m.layout = { group: g, planes: planeObjs, dims, data: L };
+  syncLayout();
+}
+function syncLayout() {
+  for (const [k, m] of Object.entries(models)) {
+    if (!m.layout) continue;
+    const here = k === current;
+    m.layout.planes.forEach(o => { o.visible = here && planesOn; });
+    m.layout.dims.forEach(x => { x.ln.visible = here && dimsOn; if (!(here && dimsOn)) x.label.style.display = 'none'; });
+  }
+  const cur = current && models[current];
+  const has = !!(cur && cur.layout);
+  for (const id of ['planesBtn', 'dimsBtn']) {
+    const b = document.getElementById(id);
+    b.disabled = !has; b.title = has ? '' : 'No auto-analysis for this view yet';
+  }
+  document.getElementById('planesBtn').classList.toggle('on', planesOn && has);
+  document.getElementById('dimsBtn').classList.toggle('on', dimsOn && has);
+  document.getElementById('analyzeBtn').style.display = (cur && cur.isPoints && !has) ? '' : 'none';
+  if (!has || !(planesOn || dimsOn)) { layoutInfo.style.display = 'none'; return; }
+  const L = cur.layout.data;
+  const n = t => L.planes.filter(p => p.type === t).length;
+  let h = 'Detected: ' + n('wall') + ' walls, ' + n('floor') + ' floor, ' + n('ceiling') + ' ceiling' + (L.manhattan ? ' (square room)' : '') + '.';
+  h += ' Estimated, not for ordering materials.';
+  if (!calibrated()) h += ' <b style="color:#ff9f1a">Not in real units yet:</b> use Measure, draw a line over something you know, then "set".';
+  if (cur.layout.dims.some(x => x.low)) h += ' Dashed lines are low confidence: verify on site.';
+  for (const w of (L.warnings || [])) h += '<br>Note: ' + w;
+  layoutInfo.innerHTML = h; layoutInfo.style.display = 'block';
+}
+function updateLayoutLabels() {
+  const cur = current && models[current];
+  if (!cur || !cur.layout || !dimsOn) return;
+  const w = innerWidth, h = innerHeight, v = new THREE.Vector3();
+  for (const x of cur.layout.dims) {
+    v.copy(x.mid); cur.layout.group.localToWorld(v); v.project(camera);
+    x.label.style.display = v.z < 1 ? '' : 'none';
+    x.label.style.left = ((v.x * 0.5 + 0.5) * w) + 'px';
+    x.label.style.top = ((-v.y * 0.5 + 0.5) * h) + 'px';
+    x.label.textContent = (x.d.kind === 'height' ? 'Height ' : '') + fmtDist(x.d.dist) + (x.low ? ' (verify)' : '');
+  }
+}
+document.getElementById('planesBtn').onclick = () => { planesOn = !planesOn; syncLayout(); };
+document.getElementById('dimsBtn').onclick = () => { dimsOn = !dimsOn; syncLayout(); };
+async function loadLayouts(files) {
+  const have = new Set(files.map(f => f.name));
+  for (const name of Object.keys(models)) {
+    const mm = name.match(/^fused(_[0-9]+)?[.]ply$/);
+    if (!mm) continue;
+    const lname = 'layout' + (mm[1] || '') + '.json';
+    if (!have.has(lname)) continue;
+    try {
+      const r = await fetch('/api/download/results/' + jobId + '/' + lname, { cache: 'no-store' });
+      if (r.ok) buildLayout(name, await r.json());
+    } catch (e) { console.warn('layout load failed', e); }
+  }
+}
+document.getElementById('analyzeBtn').onclick = async () => {
+  const b = document.getElementById('analyzeBtn');
+  b.disabled = true; b.textContent = 'Analyzing...';
+  try {
+    const r = await fetch('/api/analyze/' + jobId, { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+    for (let i = 0; i < 120; i++) {
+      await new Promise(res => setTimeout(res, 5000));
+      const s = await (await fetch('/api/remesh-status/' + d.runpod_id)).json();
+      if (s.status === 'COMPLETED') break;
+      if (s.status === 'FAILED' || s.status === 'CANCELLED') throw new Error('analysis ' + s.status);
+    }
+    const files = (await (await fetch('/api/files/' + jobId)).json()).files;
+    await loadLayouts(files);
+    planesOn = dimsOn = true; syncLayout();
+  } catch (e) { alert('Analysis failed: ' + e.message); }
+  b.disabled = false; b.textContent = 'Run auto-analysis';
+};
+
 async function main() {
   const res = await fetch('/api/files/' + jobId);
   const data = await res.json();
@@ -590,6 +720,8 @@ async function main() {
     fill.style.width = '0%';
   }
   show(current);
+  await loadLayouts(data.files);
+  if (Object.values(models).some(x => x.layout)) { dimsOn = true; syncLayout(); }
 }
 main().catch(e => { errEl.textContent = e.message; loadmsg.textContent = 'Could not load model'; console.error(e); });
 </script>
@@ -688,6 +820,25 @@ export default {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
         body: JSON.stringify({ input: { remesh: { job_id: jobId, worker_url: url.origin, upload_token: env.UPLOAD_TOKEN } } }),
+      });
+      if (!r.ok) return Response.json({ error: 'RunPod error', details: await r.text() }, { status: 502, headers: corsHeaders });
+      const d = await r.json();
+      return Response.json({ runpod_id: d.id, status: d.status }, { headers: corsHeaders });
+    }
+
+    // Run plane detection + wall-to-wall dimensions on a job's stored dense clouds -> results/{job}/layout*.json
+    if (url.pathname.startsWith('/api/analyze/') && request.method === 'POST') {
+      const jobId = url.pathname.replace('/api/analyze/', '');
+      if (!/^[0-9a-f-]{36}$/.test(jobId)) {
+        return Response.json({ error: 'Bad job id' }, { status: 400, headers: corsHeaders });
+      }
+      if (!(await env.BUCKET.head(`results/${jobId}/fused.ply`))) {
+        return Response.json({ error: 'No fused.ply for this job' }, { status: 404, headers: corsHeaders });
+      }
+      const r = await fetch(`https://api.runpod.ai/v2/${env.RUNPOD_ENDPOINT_ID}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${env.RUNPOD_API_KEY}` },
+        body: JSON.stringify({ input: { analyze: { job_id: jobId, worker_url: url.origin, upload_token: env.UPLOAD_TOKEN } } }),
       });
       if (!r.ok) return Response.json({ error: 'RunPod error', details: await r.text() }, { status: 502, headers: corsHeaders });
       const d = await r.json();
