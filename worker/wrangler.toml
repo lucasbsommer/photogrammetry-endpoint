@@ -11,6 +11,10 @@ bucket_name = "photogrammetry"
 binding = "USERS"
 id = "4a9b6a6f95894a1297eb770275224145"
 
+[[routes]]
+pattern = "upload.bosspdx.com/*"
+zone_name = "bosspdx.com"
+
 [vars]
 RUNPOD_ENDPOINT_ID = "f71mp7yz2n0we9"
 
