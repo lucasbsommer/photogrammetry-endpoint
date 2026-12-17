@@ -71,6 +71,9 @@ export default {
     if (path === '/demo' && request.method === 'GET') {
       return html(VIEWER_PAGE);
     }
+    if (path === '/login' && request.method === 'GET') {
+      return html('<html><body style="background:#0a0a0a;color:#e0e0e0;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h1>Sign in required</h1><p>This app uses Cloudflare Access for authentication.</p><p><a href="/" style="color:#4a9eff">Back to home</a></p></div></body></html>');
+    }
 
     // ---- Auth-required pages ----
     if (path === '/dashboard' && request.method === 'GET') {
