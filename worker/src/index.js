@@ -158,7 +158,7 @@ export default {
 
     // ---- SEO ----
     if (path === '/robots.txt') {
-      return new Response('User-agent: *\\nAllow: /\\nSitemap: ' + url.origin + '/sitemap.xml', {
+      return new Response('User-agent: *\nAllow: /\nSitemap: ' + url.origin + '/sitemap.xml', {
         headers: { 'Content-Type': 'text/plain' },
       });
     }
