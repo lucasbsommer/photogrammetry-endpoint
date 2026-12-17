@@ -7,5 +7,18 @@ account_id = "8402e58e85d8861966fc1308cc2ec1a2"
 binding = "BUCKET"
 bucket_name = "photogrammetry"
 
+[[kv_namespaces]]
+binding = "USERS"
+id = "4a9b6a6f95894a1297eb770275224145"
+
 [vars]
 RUNPOD_ENDPOINT_ID = "f71mp7yz2n0we9"
+
+# Secrets (set via `wrangler secret put <NAME>`):
+# RUNPOD_API_KEY
+# UPLOAD_TOKEN
+# RESEND_API_KEY
+# STRIPE_SECRET_KEY
+# STRIPE_WEBHOOK_SECRET
+# STRIPE_PRICE_SINGLE
+# STRIPE_PRICE_PACK10

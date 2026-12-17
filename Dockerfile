@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg python3 python3-pip wget curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir --break-system-packages runpod requests numpy scipy
+RUN pip3 install --no-cache-dir --break-system-packages runpod requests numpy scipy Pillow trimesh
 
 WORKDIR /app
 COPY handler.py analyze.py ./

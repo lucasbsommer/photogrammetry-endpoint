@@ -14,6 +14,10 @@ import requests
 import json
 import runpod
 
+import numpy as np
+from scipy.ndimage import convolve
+from PIL import Image
+
 import analyze
 
 FRAME_INTERVAL = 1
@@ -90,6 +94,96 @@ def extract_frames(video_path, output_dir, interval=FRAME_INTERVAL, max_frames=M
 
     frames = sorted(f for f in os.listdir(output_dir) if f.endswith(".jpg"))
     return len(frames)
+
+
+def check_frame_quality(frames_dir):
+    """Pre-flight quality check on extracted frames. Catches blur and exposure
+    issues before burning GPU time on COLMAP."""
+    frames = sorted(f for f in os.listdir(frames_dir) if f.endswith(".jpg"))
+    n = len(frames)
+    if n == 0:
+        return {"frame_count": 0, "blur_ratio": 1.0, "dark_ratio": 0.0,
+                "bright_ratio": 0.0, "quality": "fail",
+                "message": "No frames extracted from video."}
+
+    # Sample every 5th frame, up to 20
+    step = max(1, n // 20)
+    sample = frames[::step][:20]
+
+    laplacian_kernel = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]], dtype=np.float64)
+    blur_count = 0
+    dark_count = 0
+    bright_count = 0
+
+    for fname in sample:
+        try:
+            img = Image.open(os.path.join(frames_dir, fname)).convert("L")
+            arr = np.asarray(img, dtype=np.float64)
+            lap = convolve(arr, laplacian_kernel)
+            variance = float(np.var(lap))
+            mean_brightness = float(np.mean(arr))
+
+            if variance < 100:
+                blur_count += 1
+            if mean_brightness < 30:
+                dark_count += 1
+            elif mean_brightness > 225:
+                bright_count += 1
+        except Exception as e:
+            print(f"quality check skipped {fname}: {e}", flush=True)
+
+    total = len(sample) or 1
+    blur_ratio = blur_count / total
+    dark_ratio = dark_count / total
+    bright_ratio = bright_count / total
+
+    result = {
+        "frame_count": n,
+        "blur_ratio": round(blur_ratio, 2),
+        "dark_ratio": round(dark_ratio, 2),
+        "bright_ratio": round(bright_ratio, 2),
+    }
+
+    if blur_ratio > 0.5:
+        result["quality"] = "fail"
+        result["message"] = (
+            "Most frames are too blurry for 3D reconstruction. "
+            "Try recording with slower, steadier movement and ensure good lighting."
+        )
+    elif dark_ratio > 0.5:
+        result["quality"] = "warning"
+        result["message"] = "Many frames are very dark. Results may be poor - try better lighting."
+    elif bright_ratio > 0.5:
+        result["quality"] = "warning"
+        result["message"] = "Many frames are overexposed. Avoid pointing the camera at windows or bright lights."
+    else:
+        result["quality"] = "good"
+        result["message"] = None
+
+    return result
+
+
+def classify_error(error_str, stage=None):
+    """Map raw pipeline errors to customer-friendly messages."""
+    if not error_str:
+        return "Processing encountered an error. Try again, or contact support."
+    e = error_str.lower()
+    if "only" in e and "frame" in e:
+        return "Video too short. Record at least 30 seconds of footage."
+    if "no model" in e or "no reconstruction" in e or "no model produced" in e:
+        return ("Could not reconstruct - not enough visual features. "
+                "Try slower movement with more overlap between views.")
+    if "timeout" in e and "patch_match" in e:
+        return ("Scene too complex for processing. "
+                "Try a shorter video focusing on one room at a time.")
+    if "stereo_fusion" in e or "0 points" in e:
+        return ("Reconstruction failed - insufficient depth data. "
+                "Ensure good lighting and textured surfaces.")
+    if "ffmpeg" in e:
+        return "Could not read your video file. Try a different video format (MP4 is best)."
+    if "timeout" in e:
+        return "Processing took too long. Try a shorter video."
+    return "Processing encountered an error. Try again, or contact support."
 
 
 def check_gpu():
@@ -403,6 +497,16 @@ def handler(event):
         if num_frames < 3:
             raise RuntimeError(f"Only {num_frames} frames extracted, need at least 3")
 
+        update_job(r2_config, "IN_PROGRESS", stage="quality_check")
+        yield {"status": "checking_quality"}
+        quality = check_frame_quality(frames_dir)
+        yield {"status": "quality_result", **quality}
+        if quality["quality"] == "fail":
+            msg = quality.get("message") or "Video quality too low for 3D reconstruction."
+            update_job(r2_config, "FAILED", error=msg, errorClass="quality", quality=quality)
+            yield {"error": msg, "errorClass": "quality", "quality": quality}
+            return
+
         update_job(r2_config, "IN_PROGRESS", stage="running_sfm")
         yield {"status": "running_sfm", "use_gpu": has_gpu}
         colmap_dir = os.path.join(work_dir, "colmap")
@@ -510,6 +614,41 @@ def handler(event):
             stats["fused_ply_bytes"] = stats.get("fused_ply_bytes_0")
             stats["mesh_ply_bytes"] = os.path.getsize(files["meshed.ply"]) if files.get("meshed.ply") else None
 
+        # Format conversion (PLY to OBJ and glTF)
+        try:
+            import trimesh
+            for key, path in list(files.items()):
+                if path.endswith(".ply") and os.path.exists(path):
+                    update_job(r2_config, "IN_PROGRESS", stage="converting_formats")
+                    yield {"status": "converting_formats", "source": key}
+                    try:
+                        cloud = trimesh.load(path)
+                        obj_path = path.replace(".ply", ".obj")
+                        cloud.export(obj_path, file_type="obj")
+                        files[key.replace(".ply", ".obj")] = obj_path
+
+                        glb_path = path.replace(".ply", ".glb")
+                        cloud.export(glb_path, file_type="glb")
+                        files[key.replace(".ply", ".glb")] = glb_path
+                    except Exception as conv_err:
+                        print(f"format conversion for {key} failed: {conv_err}", flush=True)
+                        yield {"status": "conversion_warning", "file": key, "error": str(conv_err)[:200]}
+        except ImportError:
+            print("trimesh not available, skipping format conversion", flush=True)
+
+        # ZIP bundle of all outputs
+        try:
+            import zipfile
+            zip_path = os.path.join(work_dir, "scan_bundle.zip")
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for key, path in files.items():
+                    if os.path.exists(path):
+                        zf.write(path, key)
+            files["scan_bundle.zip"] = zip_path
+            yield {"status": "bundle_created", "size": os.path.getsize(zip_path)}
+        except Exception as zip_err:
+            print(f"ZIP bundle failed: {zip_err}", flush=True)
+
         if r2_config:
             update_job(r2_config, "IN_PROGRESS", stage="uploading_results")
             yield {"status": "uploading_results"}
@@ -526,20 +665,23 @@ def handler(event):
 
     except subprocess.TimeoutExpired as e:
         err = f"Pipeline timeout: {str(e)[:200]}"
+        friendly = classify_error(err, "timeout")
         print(f"HANDLER ERROR: {err}", flush=True)
-        update_job(r2_config, "FAILED", error=err, r2_keys=r2_keys)
-        yield {"error": err, "r2_keys": r2_keys if r2_keys else None}
+        update_job(r2_config, "FAILED", error=err, errorClass="timeout", friendlyError=friendly, r2_keys=r2_keys)
+        yield {"error": err, "errorClass": "timeout", "friendlyError": friendly, "r2_keys": r2_keys if r2_keys else None}
     except subprocess.CalledProcessError as e:
         stderr = e.stderr[-500:] if e.stderr else "no stderr"
         err = f"Pipeline failed at {e.cmd[0] if e.cmd else 'unknown'}: {stderr}"
+        friendly = classify_error(err)
         print(f"HANDLER ERROR: {err}", flush=True)
-        update_job(r2_config, "FAILED", error=err, r2_keys=r2_keys)
-        yield {"error": err, "r2_keys": r2_keys if r2_keys else None}
+        update_job(r2_config, "FAILED", error=err, errorClass="pipeline", friendlyError=friendly, r2_keys=r2_keys)
+        yield {"error": err, "errorClass": "pipeline", "friendlyError": friendly, "r2_keys": r2_keys if r2_keys else None}
     except Exception as e:
         err = f"Unexpected error: {str(e)[:500]}"
+        friendly = classify_error(err)
         print(f"HANDLER ERROR: {err}", flush=True)
-        update_job(r2_config, "FAILED", error=err, r2_keys=r2_keys)
-        yield {"error": err, "r2_keys": r2_keys if r2_keys else None}
+        update_job(r2_config, "FAILED", error=err, errorClass="unknown", friendlyError=friendly, r2_keys=r2_keys)
+        yield {"error": err, "errorClass": "unknown", "friendlyError": friendly, "r2_keys": r2_keys if r2_keys else None}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
